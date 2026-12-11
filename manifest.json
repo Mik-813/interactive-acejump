@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "mik.hints",
+  "name": "Hints",
+  "version": "1.0.0",
+  "author": "mik",
+  "description": "Vimium-style keyboard hints for UI elements and words in the focused window",
+  "kinds": [
+    "overlay"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "overlay": "Hints.qml"
+  }
+}
