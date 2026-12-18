@@ -1,77 +1,40 @@
 # mik.hints
 
-Vimium-style "f" hints for the whole desktop, scoped to the focused window.
+Computer-vision Vimium-style keyboard hints for Omarchy / Hyprland.
 
-| Key | Action |
-|-----|--------|
-| `SUPER + CTRL + F` | Label clickable/focusable elements. Type a label to **activate** it (click/press); hold **Shift** while typing to only **focus** it. |
-| `SUPER + A` | Label every WORD (whitespace-separated run, e.g. `][oqweAAt;`). Type a label to **select** that word with a real selection. |
+Captures the focused window with `grim`, detects interactive UI elements and text in under 0.25s on GPU (no AT-SPI / accessibility tree required), and renders a 1:1 overlay anchored to the target window.
 
-While hints are shown: `Esc` cancels, `Backspace` deletes the last typed key.
+## Models & Pipeline
 
-After a word is picked, extend the selection with the app's usual keys
-(`Shift+Arrow`, `Ctrl+Shift+Arrow`, …) and copy it normally (`Ctrl+C`).
+- **UI Elements (`SUPER + CTRL + F`)**:
+  - [OmniParser v2 `icon_detect`](https://huggingface.co/microsoft/OmniParser-v2.0) (YOLOv8 ONNX, AGPL-3.0 weights) for buttons, icons, tabs, inputs, and controls.
+  - [PaddleOCR PP-OCRv5 Mobile](https://github.com/PaddlePaddle/PaddleOCR) text detection (via `rapidocr`) unioned with icon boxes so clickable text links and menu items are always labeled.
+  - Picking a hint unmaps the overlay and clicks the target via Wayland `zwlr_virtual_pointer_v1` (hold `Shift` on the final key to hover without clicking).
+- **Words & Text Selection (`SUPER + A`)**:
+  - PP-OCRv5 Mobile text detection + fast vertical-projection word splitting produces instant word boxes without waiting for full-screen OCR.
+  - Picking a word enters selection mode and starts lazy priority-queue OCR expanding outward from the selected line while you adjust the selection.
+  - `Shift + Arrows` / `Shift + h/j/k/l` / `Shift + Home/End` extend the selection; plain arrows move the cursor; `Ctrl+C`, `y`, or `Enter` copies the recognized text to the clipboard via `wl-copy`; `Esc` cancels.
 
-## How it works
+## Keybindings
 
-- `Hints.qml` is an overlay plugin. It draws the labels on a layer-shell surface and
-  takes the keyboard while they are shown.
-- `scripts/hints.py` gets the data from the **AT-SPI** accessibility tree,
-  which is what screen readers use.
-  - Elements are visible objects that are actionable or focusable.
-  - Words come from the `Text` interface, using per-character extents.
-- To select a word, the script performs a short drag with a **virtual
-  pointer** (`scripts/vpointer.py`, `zwlr_virtual_pointer_v1`). The app then
-  creates a real selection with a real caret, so selection keys and copying
-  behave as usual. The cursor is put back afterwards. If the drag fails, the
-  script falls back to AT-SPI `setSelection`.
-- Activating an editable field clicks it, because GTK4 ignores AT-SPI focus
-  requests. Other elements use their first AT-SPI action, with a click as the
-  fallback.
-- **Terminals / TUIs (foot):** terminals do not expose their text over
-  AT-SPI. For foot, a `pipe-visible` binding in `~/.config/foot/foot.ini`
-  dumps the visible screen, and the words are mapped onto the cell grid.
-  - After you pick a word, the overlay shows a selection over the real cells.
-    It stays open in a selection mode:
-    - `Shift+Arrow` / `Arrow` extend the selection and `Ctrl+Arrow` moves by word.
-    - `Home`/`End` move to the start or end of the line.
-    - `Ctrl+C`, `Enter` or `y` copy the selection and close the overlay.
-  - This works the same in any TUI (vim, htop, less…). The terminal never
-    gets the mouse, so TUI mouse modes do not interfere.
+Configured in `~/.config/hypr/bindings.lua`:
 
-## Accessibility setup
+- `SUPER + CTRL + F` — Element hints (`{"mode":"elements"}`)
+- `SUPER + A` — Word hints & text selection (`{"mode":"words"}`)
 
-These changes are made outside the plugin:
+## Lifecycle (`./run.sh`)
 
-- `--force-renderer-accessibility` in `~/.config/chromium-flags.conf` and
-  `~/.config/brave-origin-flags.conf`. Covers Chromium, Brave and web apps.
-- `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1` / `QT_ACCESSIBILITY=1` via `hl.env` in
-  `~/.config/hypr/hyprland.lua`. Covers Qt apps.
-- GTK and Firefox expose AT-SPI by default.
-- Electron apps need `--force-renderer-accessibility` on their own command line.
-
-Apps only pick up these settings after a restart. Qt apps need a re-login,
-because the environment is read at session start.
-
-## Limitations
-
-- Coverage depends on what each app exposes over AT-SPI. Canvas-drawn UIs
-  (games, some Electron/Flutter apps) expose little or nothing.
-- Text marked `user-select: none` on web pages cannot be selected.
-- Qt does not report per-character extents for every widget, so word boxes
-  there are estimated and can be slightly off.
-- In browsers, `Shift+Arrow` only extends a selection on normal page text
-  when caret browsing is on (`F7`). Inputs work without it.
-- foot is the only terminal with TUI support. Other terminals fall back to
-  whatever they expose over AT-SPI, which is usually nothing.
-
-## Debug
+All dependencies (`uv`, Python 3.12, `.venv`, CUDA 12 / cuDNN 9.5 wheels, and ONNX models) live inside this plugin directory—nothing is installed globally.
 
 ```sh
-# one-shot scan of the active window (or MIK_HINTS_WINDOW=<address>)
-python3 scripts/hints.py session words </dev/null | head -c 600
-(sleep 1; echo "activate 0") | python3 scripts/hints.py session elements
+./run.sh setup     # Download uv, Python 3.12, .venv, and ONNX models
+./run.sh start     # Start the warm hintsd daemon (auto-started on first summon)
+./run.sh stop      # Stop hintsd
+./run.sh restart   # Restart hintsd
+./run.sh status    # Check daemon status and active ONNX providers
+./run.sh log       # Show recent daemon logs
+./run.sh bench     # Benchmark capture + element/word/OCR latency
+./run.sh destroy   # Wipe .venv, .runtime, and models (interactive confirm; -y to skip)
 ```
 
-If you edit `Hints.qml`, run `omarchy restart shell`. Hot reload can keep
-a cached component.
+> **Note:** If you previously enabled AT-SPI environment variables (`ACCESSIBILITY_ENABLED`, `QT_LINUX_ACCESSIBILITY_ALWAYS_ON`, etc.) in `~/.config/hypr/hyprland.lua` for the old version of this plugin, they are no longer needed and can be safely removed.
