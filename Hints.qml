@@ -43,6 +43,10 @@ Item {
   // Word-select mode state (indices into root.items)
   property int anchorIdx: 0
   property int cursorIdx: 0
+  // Vim selection state: "none" | "word" | "line"
+  property string visualMode: "none"
+  property string vimCount: ""
+  property string vimPending: ""
   // Cache of recognized line OCR results: { [line_id]: { text, words: { [word_id]: str } } }
   property var ocrCache: ({})
   property int ocrRevision: 0
@@ -80,6 +84,9 @@ Item {
     root.matchCount = 0
     root.anchorIdx = 0
     root.cursorIdx = 0
+    root.visualMode = "none"
+    root.vimCount = ""
+    root.vimPending = ""
     root.ocrCache = ({})
     root.ocrRevision = 0
     root.pendingCommand = ""
@@ -247,6 +254,9 @@ Item {
     if (root.mode === "words") {
       root.anchorIdx = index
       root.cursorIdx = index
+      root.visualMode = "none"
+      root.vimCount = ""
+      root.vimPending = ""
       root.phase = "wordselect"
       root.prioritizeLine(item.line_id, 10)
       return
@@ -265,23 +275,31 @@ Item {
 
   // ------------------------------------------------ word-select helpers --
 
+  function lineBounds(lineId) {
+    var ln = root.lines[lineId]
+    if (!ln || !ln.word_ids || ln.word_ids.length === 0) return null
+    return { first: ln.word_ids[0], last: ln.word_ids[ln.word_ids.length - 1] }
+  }
+
   function selectionRange() {
     var a = Math.min(root.anchorIdx, root.cursorIdx)
     var b = Math.max(root.anchorIdx, root.cursorIdx)
+    if (root.visualMode === "line" && root.items.length > 0) {
+      var itemA = root.items[a]
+      var itemB = root.items[b]
+      var ba = itemA ? root.lineBounds(itemA.line_id) : null
+      var bb = itemB ? root.lineBounds(itemB.line_id) : null
+      if (ba) a = Math.min(a, ba.first)
+      if (bb) b = Math.max(b, bb.last)
+    }
     return { from: a, to: b }
   }
 
-  function findAdjacentLineWord(deltaLine) {
-    if (root.items.length === 0 || root.lines.length === 0) return root.cursorIdx
-    var cur = root.items[root.cursorIdx]
-    if (!cur) return root.cursorIdx
-    var targetLine = cur.line_id + deltaLine
-    if (targetLine < 0 || targetLine >= root.lines.length) return root.cursorIdx
-
-    var ln = root.lines[targetLine]
+  function findWordOnLine(targetLine, refCx) {
+    if (root.lines.length === 0) return root.cursorIdx
+    var clamped = Math.max(0, Math.min(root.lines.length - 1, targetLine))
+    var ln = root.lines[clamped]
     if (!ln || !ln.word_ids || ln.word_ids.length === 0) return root.cursorIdx
-
-    var curCx = cur.rect[0] + cur.rect[2] * 0.5
     var bestIdx = ln.word_ids[0]
     var bestDist = 1e9
     for (var i = 0; i < ln.word_ids.length; i++) {
@@ -289,7 +307,7 @@ Item {
       var w = root.items[wid]
       if (!w) continue
       var cx = w.rect[0] + w.rect[2] * 0.5
-      var d = Math.abs(cx - curCx)
+      var d = Math.abs(cx - refCx)
       if (d < bestDist) {
         bestDist = d
         bestIdx = wid
@@ -298,46 +316,209 @@ Item {
     return bestIdx
   }
 
+  function findAdjacentLineWord(deltaLine) {
+    if (root.items.length === 0 || root.lines.length === 0) return root.cursorIdx
+    var cur = root.items[root.cursorIdx]
+    if (!cur) return root.cursorIdx
+    var curCx = cur.rect[0] + cur.rect[2] * 0.5
+    return root.findWordOnLine(cur.line_id + deltaLine, curCx)
+  }
+
+  function moveCursorTo(nextIdx, extend) {
+    nextIdx = Math.max(0, Math.min(root.items.length - 1, nextIdx))
+    root.cursorIdx = nextIdx
+    if (!extend && root.visualMode === "none") {
+      root.anchorIdx = nextIdx
+    }
+    var target = root.items[nextIdx]
+    if (target) root.prioritizeLine(target.line_id, 8)
+  }
+
   function handleWordSelectKey(event) {
     var shift = (event.modifiers & Qt.ShiftModifier) !== 0
     var ctrl = (event.modifiers & Qt.ControlModifier) !== 0
     var k = event.key
+    var txt = event.text || ""
 
-    if ((ctrl && k === Qt.Key_C) || k === Qt.Key_Return || k === Qt.Key_Enter || (!ctrl && event.text === "y")) {
+    if (k === Qt.Key_Escape) {
+      if (root.vimPending !== "" || root.vimCount !== "") {
+        root.vimPending = ""
+        root.vimCount = ""
+        return true
+      }
+      if (root.visualMode !== "none") {
+        root.visualMode = "none"
+        root.anchorIdx = root.cursorIdx
+        return true
+      }
+      root.dismiss()
+      return true
+    }
+
+    if ((ctrl && k === Qt.Key_C) || k === Qt.Key_Return || k === Qt.Key_Enter || (!ctrl && txt === "y")) {
+      root.vimPending = ""
+      root.vimCount = ""
       root.requestCopySelection()
+      return true
+    }
+
+    // Y copies the entire current line immediately
+    if (!ctrl && txt === "Y") {
+      root.vimPending = ""
+      root.vimCount = ""
+      var curY = root.items[root.cursorIdx]
+      if (curY) {
+        var bY = root.lineBounds(curY.line_id)
+        if (bY) {
+          root.anchorIdx = bY.first
+          root.cursorIdx = bY.last
+          root.visualMode = "line"
+        }
+      }
+      root.requestCopySelection()
+      return true
+    }
+
+    // Numeric count prefix (1-9, or 0 once count has started)
+    if (!ctrl && txt.length === 1 && ((txt >= "1" && txt <= "9") || (txt === "0" && root.vimCount.length > 0))) {
+      if (root.vimCount.length < 4) root.vimCount += txt
+      return true
+    }
+
+    var count = root.vimCount.length > 0 ? Math.max(1, parseInt(root.vimCount, 10)) : 1
+    var hasCount = root.vimCount.length > 0
+
+    // Two-key g-prefix motions (gg, ge, gE)
+    if (root.vimPending === "g") {
+      root.vimPending = ""
+      root.vimCount = ""
+      if (txt === "g") {
+        if (hasCount && root.lines.length > 0) {
+          var gLine = Math.max(0, Math.min(root.lines.length - 1, count - 1))
+          var gb = root.lineBounds(gLine)
+          root.moveCursorTo(gb ? gb.first : 0, false)
+        } else {
+          root.moveCursorTo(0, false)
+        }
+        return true
+      }
+      if (txt === "e" || txt === "E") {
+        root.moveCursorTo(root.cursorIdx - count, false)
+        return true
+      }
+      return true
+    }
+
+    if (!ctrl && txt === "g") {
+      root.vimPending = "g"
+      return true
+    }
+
+    // Visual mode toggles & anchor swap
+    if (!ctrl && txt === "v") {
+      root.vimCount = ""
+      if (root.visualMode === "word") {
+        root.visualMode = "none"
+        root.anchorIdx = root.cursorIdx
+      } else {
+        root.visualMode = "word"
+      }
+      return true
+    }
+    if (!ctrl && txt === "V") {
+      root.vimCount = ""
+      if (root.visualMode === "line") {
+        root.visualMode = "none"
+        root.anchorIdx = root.cursorIdx
+      } else {
+        root.visualMode = "line"
+      }
+      return true
+    }
+    if (!ctrl && txt === "o" && root.visualMode !== "none") {
+      root.vimCount = ""
+      var tmp = root.anchorIdx
+      root.anchorIdx = root.cursorIdx
+      root.cursorIdx = tmp
+      return true
+    }
+
+    // Half-page / page jumps (Ctrl+D / Ctrl+U)
+    if (ctrl && k === Qt.Key_D) {
+      root.vimCount = ""
+      var stepD = Math.max(1, Math.floor(root.lines.length / 4))
+      root.moveCursorTo(root.findAdjacentLineWord(stepD * count), false)
+      return true
+    }
+    if (ctrl && k === Qt.Key_U) {
+      root.vimCount = ""
+      var stepU = Math.max(1, Math.floor(root.lines.length / 4))
+      root.moveCursorTo(root.findAdjacentLineWord(-stepU * count), false)
       return true
     }
 
     var nextIdx = root.cursorIdx
     var moved = true
-    if (k === Qt.Key_Left || (!ctrl && event.text === "h")) {
-      nextIdx = Math.max(0, root.cursorIdx - 1)
-    } else if (k === Qt.Key_Right || (!ctrl && event.text === "l")) {
-      nextIdx = Math.min(root.items.length - 1, root.cursorIdx + 1)
-    } else if (k === Qt.Key_Up || (!ctrl && event.text === "k")) {
-      nextIdx = root.findAdjacentLineWord(-1)
-    } else if (k === Qt.Key_Down || (!ctrl && event.text === "j")) {
-      nextIdx = root.findAdjacentLineWord(1)
-    } else if (k === Qt.Key_Home || event.text === "0") {
-      var curH = root.items[root.cursorIdx]
-      if (curH && root.lines[curH.line_id] && root.lines[curH.line_id].word_ids.length > 0) {
-        nextIdx = root.lines[curH.line_id].word_ids[0]
+    var extendWithShift = false
+    var cur = root.items[root.cursorIdx]
+    var bounds = cur ? root.lineBounds(cur.line_id) : null
+
+    if (k === Qt.Key_Left) {
+      nextIdx = root.cursorIdx - count
+      extendWithShift = shift
+    } else if (k === Qt.Key_Right) {
+      nextIdx = root.cursorIdx + count
+      extendWithShift = shift
+    } else if (k === Qt.Key_Up) {
+      nextIdx = root.findAdjacentLineWord(-count)
+      extendWithShift = shift
+    } else if (k === Qt.Key_Down) {
+      nextIdx = root.findAdjacentLineWord(count)
+      extendWithShift = shift
+    } else if (k === Qt.Key_Home) {
+      nextIdx = bounds ? bounds.first : root.cursorIdx
+      extendWithShift = shift
+    } else if (k === Qt.Key_End) {
+      nextIdx = bounds ? bounds.last : root.cursorIdx
+      extendWithShift = shift
+    } else if (!ctrl && (txt === "h" || txt === "b" || txt === "B")) {
+      nextIdx = root.cursorIdx - count
+    } else if (!ctrl && (txt === "l" || txt === "w" || txt === "W" || txt === "e" || txt === "E")) {
+      nextIdx = root.cursorIdx + count
+    } else if (!ctrl && txt === "k") {
+      nextIdx = root.findAdjacentLineWord(-count)
+    } else if (!ctrl && txt === "j") {
+      nextIdx = root.findAdjacentLineWord(count)
+    } else if (!ctrl && (txt === "0" || txt === "^")) {
+      nextIdx = bounds ? bounds.first : root.cursorIdx
+    } else if (!ctrl && txt === "$") {
+      nextIdx = bounds ? bounds.last : root.cursorIdx
+    } else if (!ctrl && txt === "G") {
+      if (hasCount && root.lines.length > 0) {
+        var targetG = Math.max(0, Math.min(root.lines.length - 1, count - 1))
+        var bG = root.lineBounds(targetG)
+        nextIdx = bG ? bG.first : root.items.length - 1
+      } else {
+        nextIdx = root.items.length - 1
       }
-    } else if (k === Qt.Key_End || event.text === "$") {
-      var curE = root.items[root.cursorIdx]
-      if (curE && root.lines[curE.line_id] && root.lines[curE.line_id].word_ids.length > 0) {
-        var wids = root.lines[curE.line_id].word_ids
-        nextIdx = wids[wids.length - 1]
-      }
+    } else if (!ctrl && txt === "H") {
+      var bH = root.lineBounds(0)
+      nextIdx = bH ? bH.first : 0
+    } else if (!ctrl && txt === "M") {
+      var midLine = Math.floor(root.lines.length / 2)
+      var bM = root.lineBounds(midLine)
+      nextIdx = bM ? bM.first : root.cursorIdx
+    } else if (!ctrl && txt === "L") {
+      var lastLine = Math.max(0, root.lines.length - 1)
+      var bL = root.lineBounds(lastLine)
+      nextIdx = bL ? bL.first : root.items.length - 1
     } else {
       moved = false
     }
 
     if (moved) {
-      root.cursorIdx = nextIdx
-      if (!shift) root.anchorIdx = nextIdx
-      var target = root.items[nextIdx]
-      if (target) root.prioritizeLine(target.line_id, 8)
+      root.vimCount = ""
+      root.moveCursorTo(nextIdx, extendWithShift)
       return true
     }
     return false
@@ -482,11 +663,11 @@ Item {
         focus: true
         Keys.onPressed: event => {
           event.accepted = true
-          if (event.key === Qt.Key_Escape) { root.dismiss(); return }
           if (root.phase === "wordselect") {
             root.handleWordSelectKey(event)
             return
           }
+          if (event.key === Qt.Key_Escape) { root.dismiss(); return }
           if (root.phase !== "hints") return
           if (event.key === Qt.Key_Backspace) {
             if (root.typed.length > 0) root.typed = root.typed.slice(0, -1)
@@ -523,16 +704,17 @@ Item {
           Rectangle {
             required property var modelData
             required property int index
-            readonly property int selFrom: Math.min(root.anchorIdx, root.cursorIdx)
-            readonly property int selTo: Math.max(root.anchorIdx, root.cursorIdx)
-            readonly property bool selected: index >= selFrom && index <= selTo
+            readonly property var selRange: {
+              root.anchorIdx; root.cursorIdx; root.visualMode
+              return root.selectionRange()
+            }
+            readonly property bool selected: index >= selRange.from && index <= selRange.to
             readonly property bool isCursor: index === root.cursorIdx
             visible: selected
             x: modelData.rect[0]
             y: modelData.rect[1]
             width: Math.max(4, modelData.rect[2])
             height: Math.max(4, modelData.rect[3])
-            radius: 2
             color: root.selectionColor
             opacity: isCursor ? 0.55 : 0.35
             border.color: root.selectionColor
@@ -599,7 +781,7 @@ Item {
             elide: Text.ElideRight
             maximumLineCount: 1
             text: {
-              root.ocrRevision; root.anchorIdx; root.cursorIdx
+              root.ocrRevision; root.anchorIdx; root.cursorIdx; root.visualMode
               var s = root.buildSelectedText().replace(/\s+/g, " ").trim()
               return s.length > 0 ? s : (root.phase === "copying" ? "Recognizing..." : "Reading...")
             }
@@ -614,7 +796,12 @@ Item {
             width: parent.width
             horizontalAlignment: Text.AlignHCenter
             elide: Text.ElideRight
-            text: "Shift+arrows / Shift+Home/End extend  ·  Ctrl+C, y or Enter copy  ·  Esc cancel"
+            text: {
+              var modeTag = root.visualMode === "line" ? "V-LINE" : (root.visualMode === "word" ? "VISUAL" : "NORMAL")
+              var pending = (root.vimCount + root.vimPending)
+              var prefix = pending.length > 0 ? ("[" + modeTag + " " + pending + "]  ") : ("[" + modeTag + "]  ")
+              return prefix + "hjkl / wWbBeE / 0^$ / gg G  ·  v/V visual · o swap · y/Y copy · Esc"
+            }
             color: root.labelTyped
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption - 1
