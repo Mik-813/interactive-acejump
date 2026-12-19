@@ -36,5 +36,3 @@ All dependencies (`uv`, Python 3.12, `.venv`, CUDA 12 / cuDNN 9.5 wheels, and ON
 ./run.sh bench     # Benchmark capture + element/word/OCR latency
 ./run.sh destroy   # Wipe .venv, .runtime, and models (interactive confirm; -y to skip)
 ```
-
-> **Note:** If you previously enabled AT-SPI environment variables (`ACCESSIBILITY_ENABLED`, `QT_LINUX_ACCESSIBILITY_ALWAYS_ON`, etc.) in `~/.config/hypr/hyprland.lua` for the old version of this plugin, they are no longer needed and can be safely removed.
