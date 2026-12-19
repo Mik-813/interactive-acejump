@@ -1,4 +1,4 @@
-# mik.hints
+# interactive-acejump
 
 Computer-vision Vimium-style keyboard hints for Omarchy / Hyprland.
 
