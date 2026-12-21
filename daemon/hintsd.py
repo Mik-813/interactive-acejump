@@ -1,4 +1,4 @@
-"""Warm CV/OCR daemon for mik.hints listening on a Unix domain socket."""
+"""Warm CV/OCR daemon for mik.widget-hints listening on a Unix domain socket."""
 import argparse
 import collections
 import json
@@ -406,10 +406,10 @@ class HintsDaemon:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="mik.hints CV/OCR daemon")
+    parser = argparse.ArgumentParser(description="mik.widget-hints CV/OCR daemon")
     parser.add_argument(
         "--socket",
-        default=os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "mik-hints.sock"),
+        default=os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "mik-widget-hints.sock"),
     )
     parser.add_argument(
         "--models-dir",

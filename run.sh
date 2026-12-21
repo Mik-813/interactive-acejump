@@ -9,7 +9,7 @@ PYTHON_BIN="$VENV_DIR/bin/python"
 MODELS_DIR="$ROOT_DIR/models"
 LOG_FILE="$RUNTIME_DIR/hintsd.log"
 PID_FILE="$RUNTIME_DIR/hintsd.pid"
-SOCK_PATH="${XDG_RUNTIME_DIR:-/tmp}/mik-hints.sock"
+SOCK_PATH="${XDG_RUNTIME_DIR:-/tmp}/mik-widget-hints.sock"
 
 ICON_DETECT_URL="https://huggingface.co/onnx-community/OmniParser-icon_detect/resolve/main/onnx/model.onnx"
 ICON_DETECT_PATH="$MODELS_DIR/icon_detect.onnx"
@@ -214,7 +214,7 @@ cmd_destroy() {
 
 cmd_help() {
   cat <<'EOF'
-mik.hints — Vision-based desktop hints runner
+mik.widget-hints — Vision-based desktop hints runner
 
 Usage: ./run.sh <command> [args]
 

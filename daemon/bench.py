@@ -1,4 +1,4 @@
-"""Latency benchmark for mik.hints CV/OCR pipeline."""
+"""Latency benchmark for mik.widget-hints CV/OCR pipeline."""
 import argparse
 import os
 import time
@@ -9,7 +9,7 @@ from daemon.detectors import VisionEngine
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Benchmark mik.hints latency")
+    parser = argparse.ArgumentParser(description="Benchmark mik.widget-hints latency")
     parser.add_argument(
         "--models-dir",
         default=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models"),

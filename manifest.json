@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "id": "mik.hints",
-  "name": "Hints",
+  "id": "mik.widget-hints",
+  "name": "Widget Hints",
   "version": "1.0.0",
   "author": "mik",
   "description": "Vimium-style keyboard hints for UI elements and words in the focused window",

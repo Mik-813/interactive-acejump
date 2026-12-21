@@ -119,7 +119,7 @@ Item {
   function dismiss() {
     root.close()
     if (root.shell && typeof root.shell.hide === "function")
-      root.shell.hide((root.manifest && root.manifest.id) || "mik.hints")
+      root.shell.hide((root.manifest && root.manifest.id) || "mik.widget-hints")
   }
 
   function notify(msg) {
@@ -645,7 +645,7 @@ Item {
       visible: root.surfaceShown && modelData.name === root.monitorName
       anchors { top: true; bottom: true; left: true; right: true }
       color: "transparent"
-      WlrLayershell.namespace: "mik-hints"
+      WlrLayershell.namespace: "mik-widget-hints"
       WlrLayershell.layer: WlrLayer.Overlay
       WlrLayershell.keyboardFocus: WlrKeyboardFocus.Exclusive
       exclusionMode: ExclusionMode.Ignore
