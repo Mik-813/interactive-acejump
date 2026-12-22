@@ -413,7 +413,11 @@ def main():
     )
     parser.add_argument(
         "--models-dir",
-        default=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models"),
+        default=os.path.join(
+            os.environ.get("MIK_HINTS_HOME")
+            or os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "mik.widget-hints"),
+            "models",
+        ),
     )
     args = parser.parse_args()
     daemon = HintsDaemon(args.socket, args.models_dir)

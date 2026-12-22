@@ -2,14 +2,18 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-RUNTIME_DIR="$ROOT_DIR/.runtime"
+# State lives outside the plugin folder: the omarchy shell watches plugin folders
+# recursively and reloads every plugin whenever a file inside one changes.
+RUNTIME_DIR="${MIK_HINTS_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/mik.widget-hints}"
 UV_BIN="$RUNTIME_DIR/bin/uv"
-VENV_DIR="$ROOT_DIR/.venv"
+VENV_DIR="$RUNTIME_DIR/venv"
 PYTHON_BIN="$VENV_DIR/bin/python"
-MODELS_DIR="$ROOT_DIR/models"
+MODELS_DIR="$RUNTIME_DIR/models"
 LOG_FILE="$RUNTIME_DIR/hintsd.log"
-PID_FILE="$RUNTIME_DIR/hintsd.pid"
+PID_FILE="${XDG_RUNTIME_DIR:-/tmp}/mik-widget-hints.pid"
 SOCK_PATH="${XDG_RUNTIME_DIR:-/tmp}/mik-widget-hints.sock"
+SERVICE_NAME="mik-widget-hints.service"
+SERVICE_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$SERVICE_NAME"
 
 ICON_DETECT_URL="https://huggingface.co/onnx-community/OmniParser-icon_detect/resolve/main/onnx/model.onnx"
 ICON_DETECT_PATH="$MODELS_DIR/icon_detect.onnx"
@@ -24,7 +28,15 @@ info() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33mWARN:\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31mERR:\033[0m %s\n' "$*" >&2; exit 1; }
 
+service_installed() {
+  [ -f "$SERVICE_FILE" ]
+}
+
 is_running() {
+  if service_installed; then
+    systemctl --user is-active --quiet "$SERVICE_NAME"
+    return
+  fi
   [ -f "$PID_FILE" ] || return 1
   local pid
   pid="$(cat "$PID_FILE" 2>/dev/null || true)"
@@ -35,18 +47,39 @@ ensure_uv() {
   if [ -x "$UV_BIN" ]; then
     return 0
   fi
-  info "Downloading standalone uv into .runtime/bin..."
+  info "Downloading standalone uv into $RUNTIME_DIR/bin..."
   mkdir -p "$RUNTIME_DIR/bin"
   curl -fsSL https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-unknown-linux-gnu.tar.gz \
     | tar -xz -C "$RUNTIME_DIR/bin" --strip-components=1
 }
 
+migrate_legacy() {
+  # Older versions kept models/, .runtime/ and .venv/ inside the plugin folder.
+  if [ -f "$ROOT_DIR/models/icon_detect.onnx" ] && [ ! -f "$ICON_DETECT_PATH" ]; then
+    info "Moving models/ out of the plugin folder..."
+    mv "$ROOT_DIR/models/icon_detect.onnx" "$ICON_DETECT_PATH"
+  fi
+  local d
+  for d in bin cache python; do
+    if [ -d "$ROOT_DIR/.runtime/$d" ] && [ ! -e "$RUNTIME_DIR/$d" ]; then
+      info "Moving .runtime/$d out of the plugin folder..."
+      mv "$ROOT_DIR/.runtime/$d" "$RUNTIME_DIR/$d"
+    fi
+  done
+  for d in .venv .runtime models; do
+    if [ -e "$ROOT_DIR/$d" ]; then
+      warn "$ROOT_DIR/$d is no longer used; remove it with: rm -rf '$ROOT_DIR/$d'"
+    fi
+  done
+}
+
 cmd_setup() {
   mkdir -p "$RUNTIME_DIR" "$MODELS_DIR"
+  migrate_legacy
   ensure_uv
 
   if [ ! -x "$PYTHON_BIN" ]; then
-    info "Creating isolated Python 3.12 environment in .venv..."
+    info "Creating isolated Python 3.12 environment in $VENV_DIR..."
     "$UV_BIN" venv -q --python 3.12 "$VENV_DIR"
   fi
 
@@ -102,13 +135,27 @@ cmd_start() {
     die "Environment not set up yet. Run: ./run.sh setup"
   fi
   if is_running; then
-    info "hintsd already running (pid $(cat "$PID_FILE"), socket $SOCK_PATH)"
+    info "hintsd already running (socket $SOCK_PATH)"
+    return 0
+  fi
+  if service_installed; then
+    info "Starting $SERVICE_NAME..."
+    systemctl --user start "$SERVICE_NAME"
+    for _ in $(seq 1 100); do
+      if [ -S "$SOCK_PATH" ]; then
+        info "hintsd ready (socket $SOCK_PATH)"
+        return 0
+      fi
+      systemctl --user is-active --quiet "$SERVICE_NAME" || die "hintsd exited during startup (see ./run.sh log)"
+      sleep 0.2
+    done
+    warn "hintsd started but socket not ready yet; check ./run.sh log"
     return 0
   fi
   mkdir -p "$RUNTIME_DIR"
   rm -f "$SOCK_PATH"
   info "Starting hintsd daemon..."
-  nohup "$PYTHON_BIN" -u -m daemon.hintsd --socket "$SOCK_PATH" --models-dir "$MODELS_DIR" \
+  PYTHONDONTWRITEBYTECODE=1 nohup "$PYTHON_BIN" -u -m daemon.hintsd --socket "$SOCK_PATH" --models-dir "$MODELS_DIR" \
     >>"$LOG_FILE" 2>&1 </dev/null &
   local pid=$!
   echo "$pid" >"$PID_FILE"
@@ -130,7 +177,10 @@ cmd_start() {
 }
 
 cmd_stop() {
-  if is_running; then
+  if service_installed; then
+    info "Stopping $SERVICE_NAME..."
+    systemctl --user stop "$SERVICE_NAME" || true
+  elif is_running; then
     local pid
     pid="$(cat "$PID_FILE")"
     info "Stopping hintsd (pid $pid)..."
@@ -155,9 +205,12 @@ cmd_restart() {
 
 cmd_status() {
   if is_running; then
-    local pid
-    pid="$(cat "$PID_FILE")"
-    printf 'hintsd: running (pid %s, socket %s)\n' "$pid" "$SOCK_PATH"
+    if service_installed; then
+      printf 'hintsd: running via %s (pid %s, socket %s)\n' "$SERVICE_NAME" \
+        "$(systemctl --user show -p MainPID --value "$SERVICE_NAME")" "$SOCK_PATH"
+    else
+      printf 'hintsd: running (pid %s, socket %s)\n' "$(cat "$PID_FILE")" "$SOCK_PATH"
+    fi
     if [ -S "$SOCK_PATH" ] && [ -x "$PYTHON_BIN" ]; then
       "$PYTHON_BIN" -m daemon.client ping || true
     fi
@@ -186,6 +239,53 @@ cmd_bench() {
   "$PYTHON_BIN" -m daemon.bench --models-dir "$MODELS_DIR" "$@"
 }
 
+cmd_service_install() {
+  if [ ! -x "$PYTHON_BIN" ] || [ ! -f "$ICON_DETECT_PATH" ]; then
+    die "Environment not set up yet. Run: ./run.sh setup"
+  fi
+  if ! service_installed && is_running; then
+    cmd_stop
+  fi
+  mkdir -p "$(dirname "$SERVICE_FILE")" "$RUNTIME_DIR"
+  info "Writing $SERVICE_FILE..."
+  cat >"$SERVICE_FILE" <<EOF
+[Unit]
+Description=mik.widget-hints CV/OCR daemon
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+WorkingDirectory=$ROOT_DIR
+Environment=XDG_CACHE_HOME=$XDG_CACHE_HOME
+Environment=HF_HOME=$HF_HOME
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=$PYTHON_BIN -u -m daemon.hintsd --socket %t/mik-widget-hints.sock --models-dir $MODELS_DIR
+StandardOutput=append:$LOG_FILE
+StandardError=append:$LOG_FILE
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target
+EOF
+  systemctl --user daemon-reload
+  systemctl --user enable "$SERVICE_NAME"
+  systemctl --user restart "$SERVICE_NAME"
+  info "hintsd now starts with your session and stays warm."
+}
+
+cmd_service_uninstall() {
+  if ! service_installed; then
+    info "$SERVICE_NAME is not installed."
+    return 0
+  fi
+  systemctl --user disable --now "$SERVICE_NAME" || true
+  rm -f "$SERVICE_FILE" "$SOCK_PATH"
+  systemctl --user daemon-reload
+  info "Removed $SERVICE_NAME."
+}
+
 cmd_destroy() {
   local yes=0
   for arg in "$@"; do
@@ -197,7 +297,7 @@ cmd_destroy() {
     if [ ! -t 0 ]; then
       die "Refusing to destroy non-interactively without --yes"
     fi
-    printf "This will stop hintsd and permanently remove .venv/, .runtime/, and models/.\n"
+    printf "This will stop hintsd and permanently remove %s.\n" "$RUNTIME_DIR"
     printf "Type 'destroy' to continue: "
     local confirm=""
     read -r confirm
@@ -207,8 +307,9 @@ cmd_destroy() {
     fi
   fi
   cmd_stop
-  info "Removing .venv/, .runtime/, and models/..."
-  rm -rf "$VENV_DIR" "$RUNTIME_DIR" "$MODELS_DIR"
+  cmd_service_uninstall
+  info "Removing $RUNTIME_DIR..."
+  rm -rf "$RUNTIME_DIR"
   info "Clean! Nothing left behind."
 }
 
@@ -219,15 +320,20 @@ mik.widget-hints — Vision-based desktop hints runner
 Usage: ./run.sh <command> [args]
 
 Commands:
-  setup          Create isolated Python env (.venv) and download CV/OCR models
+  setup          Create isolated Python env and download CV/OCR models
   start          Start the warm hintsd daemon (GPU CUDA with CPU fallback)
   stop           Stop the hintsd daemon
   restart        Restart the hintsd daemon
   status         Show daemon status and loaded providers
   log [N|-f]     Show last N lines (default 50) or follow (-f) daemon log
   bench [img]    Benchmark capture, element detection, text det & lazy OCR
-  destroy [-y]   Stop daemon and wipe .venv/, .runtime/, and models/
+  service-install    Run hintsd as a systemd user service (stays warm across logins)
+  service-uninstall  Remove the systemd user service
+  destroy [-y]   Stop daemon, remove the service, and wipe all state
   help           Show this help message
+
+State (venv, models, logs) lives in $MIK_HINTS_HOME, default
+~/.local/share/mik.widget-hints, outside the plugin folder.
 EOF
 }
 
@@ -240,6 +346,8 @@ case "${1:-help}" in
   status)  shift; cmd_status "$@" ;;
   log)     shift; cmd_log "$@" ;;
   bench)   shift; cmd_bench "$@" ;;
+  service-install)   shift; cmd_service_install "$@" ;;
+  service-uninstall) shift; cmd_service_uninstall "$@" ;;
   destroy) shift; cmd_destroy "$@" ;;
   help|-h|--help) cmd_help ;;
   *) die "Unknown command: $1 (try ./run.sh help)" ;;

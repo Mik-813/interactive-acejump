@@ -54,8 +54,8 @@ Item {
   readonly property bool surfaceShown: phase === "hints" || phase === "wordselect" || phase === "copying"
 
   // Inverted (foreground-filled) badges stay readable on both light and dark windows.
-  property color labelBackground: Commons.Color.foreground
-  property color labelText: Commons.Color.background
+  property color labelBackground: Commons.Color.background
+  property color labelText: Commons.Color.foreground
   property color labelBorder: Commons.Color.accent
   property color labelTyped: Commons.Color.muted
   property color selectionColor: Commons.Color.accent
@@ -731,8 +731,8 @@ Item {
             readonly property string label: root.labels[index] || ""
             readonly property bool matches: label.indexOf(root.typed) === 0
             visible: matches
-            x: Math.max(0, Math.min(windowFrame.width - width, modelData.rect[0] - (root.mode === "elements" ? 0 : 2)))
-            y: Math.max(0, Math.min(windowFrame.height - height, modelData.rect[1] + (root.mode === "elements" ? 0 : Math.min(0, (modelData.rect[3] - height) / 2))))
+            x: Math.round(Math.max(0, Math.min(windowFrame.width - width, modelData.rect[0] + (modelData.rect[2] - width) / 2)))
+            y: Math.round(Math.max(0, Math.min(windowFrame.height - height, modelData.rect[1] + (modelData.rect[3] - height) / 2)))
             width: badgeText.implicitWidth + 6
             height: badgeText.implicitHeight + 2
             radius: 3

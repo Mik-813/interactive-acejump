@@ -24,15 +24,17 @@ Configured in `~/.config/hypr/bindings.lua`:
 
 ## Lifecycle (`./run.sh`)
 
-All dependencies (`uv`, Python 3.12, `.venv`, CUDA 12 / cuDNN 9.5 wheels, and ONNX models) live inside this plugin directory—nothing is installed globally.
+All dependencies (`uv`, Python 3.12, venv, CUDA 12 / cuDNN 9.5 wheels, ONNX models) and logs live in `~/.local/share/mik.widget-hints` (override with `MIK_HINTS_HOME`); nothing is installed globally. They are kept out of the plugin folder on purpose: omarchy-shell watches it and reloads every plugin on any file write, so a venv, cache or log in there makes launches slow and restarts the shell.
 
 ```sh
-./run.sh setup     # Download uv, Python 3.12, .venv, and ONNX models
+./run.sh setup     # Download uv, Python 3.12, venv, and ONNX models
+./run.sh service-install    # Keep hintsd warm via a systemd user service (recommended)
+./run.sh service-uninstall  # Remove the service
 ./run.sh start     # Start the warm hintsd daemon (auto-started on first summon)
 ./run.sh stop      # Stop hintsd
 ./run.sh restart   # Restart hintsd
 ./run.sh status    # Check daemon status and active ONNX providers
 ./run.sh log       # Show recent daemon logs
 ./run.sh bench     # Benchmark capture + element/word/OCR latency
-./run.sh destroy   # Wipe .venv, .runtime, and models (interactive confirm; -y to skip)
+./run.sh destroy   # Remove the service and wipe ~/.local/share/mik.widget-hints (interactive confirm; -y to skip)
 ```
