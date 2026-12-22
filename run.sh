@@ -15,6 +15,9 @@ SOCK_PATH="${XDG_RUNTIME_DIR:-/tmp}/mik-widget-hints.sock"
 SERVICE_NAME="mik-widget-hints.service"
 SERVICE_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$SERVICE_NAME"
 
+UV_VERSION="0.14.0"
+UV_SHA256="5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9"
+
 ICON_DETECT_URL="https://huggingface.co/onnx-community/OmniParser-icon_detect/resolve/main/onnx/model.onnx"
 ICON_DETECT_PATH="$MODELS_DIR/icon_detect.onnx"
 
@@ -47,10 +50,17 @@ ensure_uv() {
   if [ -x "$UV_BIN" ]; then
     return 0
   fi
-  info "Downloading standalone uv into $RUNTIME_DIR/bin..."
+  info "Downloading standalone uv $UV_VERSION into $RUNTIME_DIR/bin..."
   mkdir -p "$RUNTIME_DIR/bin"
-  curl -fsSL https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-unknown-linux-gnu.tar.gz \
-    | tar -xz -C "$RUNTIME_DIR/bin" --strip-components=1
+  local archive="$RUNTIME_DIR/bin/uv.tar.gz"
+  curl -fsSL -o "$archive" \
+    "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-x86_64-unknown-linux-gnu.tar.gz"
+  if ! printf '%s  %s\n' "$UV_SHA256" "$archive" | sha256sum -c --quiet -; then
+    rm -f "$archive"
+    die "uv checksum mismatch; refusing to install"
+  fi
+  tar -xzf "$archive" -C "$RUNTIME_DIR/bin" --strip-components=1
+  rm -f "$archive"
 }
 
 migrate_legacy() {
