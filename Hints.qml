@@ -23,6 +23,7 @@ Item {
   property var items: []
   property var lines: []
   property var labels: []
+  property var badgeRects: []
   property string typed: ""
   property int matchCount: 0
 
@@ -64,6 +65,13 @@ Item {
   property color panelBorder: Commons.Color.menu.border
   property string fontFamily: Style.font.menuFamily
 
+  FontMetrics {
+    id: badgeMetrics
+    font.family: root.fontFamily
+    font.bold: true
+    font.pixelSize: root.mode === "elements" ? 12 : 11
+  }
+
   function startProc() {
     proc.workingDirectory = root.pluginDir
     proc.command = ["python3", "-m", "daemon.client", "session", root.mode]
@@ -80,6 +88,7 @@ Item {
     root.items = []
     root.lines = []
     root.labels = []
+    root.badgeRects = []
     root.typed = ""
     root.matchCount = 0
     root.anchorIdx = 0
@@ -139,6 +148,73 @@ Item {
         v = Math.floor(v / k)
       }
       out.push(s)
+    }
+    return out
+  }
+
+  // Badge rects in window coordinates. Badges whose natural (centered) positions collide
+  // are merged into a group and laid out side by side, centered on the group's targets.
+  function layoutBadges(items, labels) {
+    var gap = 2
+    var pad = 2
+    var hgt = Math.ceil(badgeMetrics.height) + 2
+    var groups = []
+    for (var i = 0; i < items.length; i++) {
+      var r = items[i].rect
+      var w = Math.ceil(badgeMetrics.advanceWidth((labels[i] || "").toUpperCase())) + 6
+      groups.push({
+        members: [{ idx: i, w: w, cx: r[0] + r[2] / 2, cy: r[1] + r[3] / 2 }],
+        x: 0, y: 0, w: 0, h: hgt
+      })
+    }
+
+    function place(g) {
+      g.members.sort(function(a, b) { return a.cx - b.cx })
+      var total = -gap, sx = 0, sy = 0
+      for (var m = 0; m < g.members.length; m++) {
+        total += g.members[m].w + gap
+        sx += g.members[m].cx
+        sy += g.members[m].cy
+      }
+      var n = g.members.length
+      g.w = total
+      g.x = Math.max(0, Math.min(root.winW - total, sx / n - total / 2))
+      g.y = Math.max(0, Math.min(root.winH - hgt, sy / n - hgt / 2))
+    }
+
+    for (var gi = 0; gi < groups.length; gi++) place(groups[gi])
+
+    for (var pass = 0; pass < 50; pass++) {
+      groups.sort(function(a, b) { return a.y - b.y })
+      var merged = false
+      for (var a = 0; a < groups.length; a++) {
+        var ga = groups[a]
+        if (!ga) continue
+        for (var b = a + 1; b < groups.length; b++) {
+          var gb = groups[b]
+          if (!gb) continue
+          if (gb.y >= ga.y + ga.h + pad) break
+          if (gb.x < ga.x + ga.w + pad && ga.x < gb.x + gb.w + pad) {
+            ga.members = ga.members.concat(gb.members)
+            groups[b] = null
+            place(ga)
+            merged = true
+          }
+        }
+      }
+      groups = groups.filter(function(g) { return g !== null })
+      if (!merged) break
+    }
+
+    var out = new Array(items.length)
+    for (var k = 0; k < groups.length; k++) {
+      var g = groups[k]
+      var x = g.x
+      for (var mm = 0; mm < g.members.length; mm++) {
+        var mem = g.members[mm]
+        out[mem.idx] = { x: Math.round(x), y: Math.round(g.y), w: mem.w, h: hgt }
+        x += mem.w + gap
+      }
     }
     return out
   }
@@ -214,6 +290,7 @@ Item {
     root.winH = msg.window.h
     root.lines = msg.lines || []
     root.labels = root.makeLabels(msg.items.length)
+    root.badgeRects = root.layoutBadges(msg.items, root.labels)
     root.items = msg.items
     root.typed = ""
     root.matchCount = msg.items.length
@@ -730,11 +807,12 @@ Item {
             required property int index
             readonly property string label: root.labels[index] || ""
             readonly property bool matches: label.indexOf(root.typed) === 0
+            readonly property var slot: root.badgeRects[index] || null
             visible: matches
-            x: Math.round(Math.max(0, Math.min(windowFrame.width - width, modelData.rect[0] + (modelData.rect[2] - width) / 2)))
-            y: Math.round(Math.max(0, Math.min(windowFrame.height - height, modelData.rect[1] + (modelData.rect[3] - height) / 2)))
-            width: badgeText.implicitWidth + 6
-            height: badgeText.implicitHeight + 2
+            x: slot ? slot.x : Math.round(Math.max(0, Math.min(windowFrame.width - width, modelData.rect[0] + (modelData.rect[2] - width) / 2)))
+            y: slot ? slot.y : Math.round(Math.max(0, Math.min(windowFrame.height - height, modelData.rect[1] + (modelData.rect[3] - height) / 2)))
+            width: slot ? slot.w : badgeText.implicitWidth + 6
+            height: slot ? slot.h : badgeText.implicitHeight + 2
             radius: 3
             color: root.labelBackground
             border.color: root.labelBorder
