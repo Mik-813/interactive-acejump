@@ -21,6 +21,14 @@ def _select_providers():
     return ["CPUExecutionProvider"]
 
 
+def _icon_providers():
+    """Providers for icon_detect. The default exhaustive cuDNN search uses more time and memory."""
+    return [
+        (p, {"cudnn_conv_algo_search": "HEURISTIC"}) if p == "CUDAExecutionProvider" else p
+        for p in _select_providers()
+    ]
+
+
 def _box_iou(a, b):
     """IoU between [x0, y0, x1, y1] boxes."""
     ix0 = max(a[0], b[0])
@@ -179,6 +187,13 @@ def _join_tokens(tokens):
     return out
 
 
+ICON_MODEL_FILE = "icon_detect_v2.onnx"
+# Input pixel budgets for icon_detect. 1920x1080 fits the GPU budget at 1280 px wide;
+# the CPU budget trades some recall for latency.
+ICON_MAX_PIXELS_GPU = 950_000
+ICON_MAX_PIXELS_CPU = 400_000
+
+
 class VisionEngine:
     """Holds warm ONNX sessions for UI element detection and PP-OCRv5 mobile det/rec."""
 
@@ -187,17 +202,17 @@ class VisionEngine:
         self.icon_long_edge = icon_long_edge
         self.det_limit_side = det_limit_side
 
-        icon_path = os.path.join(models_dir, "icon_detect.onnx")
+        icon_path = os.path.join(models_dir, ICON_MODEL_FILE)
         if not os.path.isfile(icon_path):
             raise FileNotFoundError(f"Missing model: {icon_path}. Run ./run.sh setup")
 
-        providers = _select_providers()
         sess_opts = ort.SessionOptions()
         sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        self.icon_sess = ort.InferenceSession(icon_path, sess_options=sess_opts, providers=providers)
+        self.icon_sess = ort.InferenceSession(icon_path, sess_options=sess_opts, providers=_icon_providers())
         self.icon_input_name = self.icon_sess.get_inputs()[0].name
 
         use_cuda = "CUDAExecutionProvider" in self.icon_sess.get_providers()
+        self.icon_max_pixels = ICON_MAX_PIXELS_GPU if use_cuda else ICON_MAX_PIXELS_CPU
         self.ocr = RapidOCR(
             params={
                 "EngineConfig.onnxruntime.use_cuda": use_cuda,
@@ -231,10 +246,10 @@ class VisionEngine:
             else [],
         }
 
-    def detect_icons(self, img_bgr, conf=0.05, iou=0.1):
+    def detect_icons(self, img_bgr, conf=0.02, iou=0.3):
         """Run OmniParser v2 icon_detect ONNX. Returns list of [x0, y0, x1, y1] in pixels."""
         ih, iw = img_bgr.shape[:2]
-        scale = self.icon_long_edge / max(ih, iw)
+        scale = min(self.icon_long_edge / max(ih, iw), (self.icon_max_pixels / (ih * iw)) ** 0.5)
         nw = max(32, int(round(iw * scale / 32.0)) * 32)
         nh = max(32, int(round(ih * scale / 32.0)) * 32)
         resized = cv2.resize(img_bgr, (nw, nh), interpolation=cv2.INTER_AREA)

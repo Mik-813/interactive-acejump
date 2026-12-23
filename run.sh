@@ -18,8 +18,10 @@ SERVICE_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$SERVICE_NAME"
 UV_VERSION="0.14.0"
 UV_SHA256="5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9"
 
-ICON_DETECT_URL="https://huggingface.co/onnx-community/OmniParser-icon_detect/resolve/main/onnx/model.onnx"
-ICON_DETECT_PATH="$MODELS_DIR/icon_detect.onnx"
+# ONNX export of icon_detect from microsoft/OmniParser-v2.0, pinned to a revision.
+ICON_DETECT_URL="https://huggingface.co/iaa2005/OmniParser-v2-icon-detect-ONNX/resolve/b2c82d53d9f464e916ac203a6803ae30452413ac/model.onnx"
+ICON_DETECT_SHA256="f0d35b8d80f1c22eafb2977e835e297eeea7f3ee9ec603e75d495051a0b00f5a"
+ICON_DETECT_PATH="$MODELS_DIR/icon_detect_v2.onnx"
 
 export UV_CACHE_DIR="$RUNTIME_DIR/cache"
 export UV_PYTHON_INSTALL_DIR="$RUNTIME_DIR/python"
@@ -65,10 +67,7 @@ ensure_uv() {
 
 migrate_legacy() {
   # Older versions kept models/, .runtime/ and .venv/ inside the plugin folder.
-  if [ -f "$ROOT_DIR/models/icon_detect.onnx" ] && [ ! -f "$ICON_DETECT_PATH" ]; then
-    info "Moving models/ out of the plugin folder..."
-    mv "$ROOT_DIR/models/icon_detect.onnx" "$ICON_DETECT_PATH"
-  fi
+  # The old models/ holds a superseded icon_detect, so it is not moved.
   local d
   for d in bin cache python; do
     if [ -d "$ROOT_DIR/.runtime/$d" ] && [ ! -e "$RUNTIME_DIR/$d" ]; then
@@ -109,8 +108,13 @@ cmd_setup() {
   if [ ! -f "$ICON_DETECT_PATH" ]; then
     info "Downloading OmniParser v2 icon_detect ONNX model..."
     curl -fsSL -o "$ICON_DETECT_PATH.tmp" "$ICON_DETECT_URL"
+    if ! printf '%s  %s\n' "$ICON_DETECT_SHA256" "$ICON_DETECT_PATH.tmp" | sha256sum -c --quiet -; then
+      rm -f "$ICON_DETECT_PATH.tmp"
+      die "icon_detect checksum mismatch; refusing to install"
+    fi
     mv "$ICON_DETECT_PATH.tmp" "$ICON_DETECT_PATH"
   fi
+  rm -f "$MODELS_DIR/icon_detect.onnx" # superseded by icon_detect_v2.onnx
 
   info "Pre-fetching RapidOCR PP-OCRv5 mobile det & rec models..."
   "$PYTHON_BIN" -c "

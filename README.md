@@ -17,7 +17,7 @@ Captures the focused window with `grim`, detects interactive UI elements and tex
 - [uv](https://github.com/astral-sh/uv) 0.14.0, pinned and checked against its SHA-256
 - Python 3.12 (via uv)
 - From PyPI: `onnxruntime-gpu`, NVIDIA CUDA/cuDNN runtime wheels, `numpy`, `opencv-python-headless`, `rapidocr`
-- OmniParser `icon_detect` ONNX weights (AGPL-3.0) from Hugging Face, and the PP-OCRv5 models (via rapidocr)
+- OmniParser v2 `icon_detect` weights (AGPL-3.0, 81 MB) as a [community ONNX export](https://huggingface.co/iaa2005/OmniParser-v2-icon-detect-ONNX) from Hugging Face, pinned and checked against its SHA-256, and the PP-OCRv5 models (via rapidocr)
 
 ## Install
 
@@ -52,7 +52,7 @@ Then delete the two `o.bind(...)` lines from `~/.config/hypr/bindings.lua`.
 ## Models & Pipeline
 
 - **UI Elements (`SUPER + CTRL + F`)**:
-  - [OmniParser v2 `icon_detect`](https://huggingface.co/microsoft/OmniParser-v2.0) (YOLOv8 ONNX, AGPL-3.0 weights) for buttons, icons, tabs, inputs, and controls.
+  - [OmniParser v2 `icon_detect`](https://huggingface.co/microsoft/OmniParser-v2.0) (YOLO11m ONNX, AGPL-3.0 weights) for buttons, icons, tabs, inputs, and controls.
   - [PaddleOCR PP-OCRv5 Mobile](https://github.com/PaddlePaddle/PaddleOCR) text detection (via `rapidocr`) unioned with icon boxes so clickable text links and menu items are always labeled.
   - Picking a hint unmaps the overlay and clicks the target via Wayland `zwlr_virtual_pointer_v1` (hold `Shift` on the final key to hover without clicking).
 - **Words & Text Selection (`SUPER + A`)**:
