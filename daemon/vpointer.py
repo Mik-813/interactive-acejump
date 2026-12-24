@@ -1,12 +1,40 @@
 """Minimal pure-Python Wayland client for zwlr_virtual_pointer_v1 (move & click)."""
-import json
 import os
 import socket
 import struct
-import subprocess
 import time
 
+from daemon.capture import list_monitors
+
 BTN_LEFT = 0x110
+SUBPIXEL_SCALE = 100
+
+
+def compute_extent(monitors):
+    """Compute bounding layout box (x0, y0, width, height) in logical coordinates."""
+    if not monitors:
+        raise RuntimeError("No active monitors found for virtual pointer extent")
+    x0 = min(float(m["x"]) for m in monitors)
+    y0 = min(float(m["y"]) for m in monitors)
+    x1 = max(float(m["x"]) + float(m["w"]) for m in monitors)
+    y1 = max(float(m["y"]) + float(m["h"]) for m in monitors)
+    ew = x1 - x0
+    eh = y1 - y0
+    if ew <= 0 or eh <= 0:
+        raise RuntimeError("Invalid monitor layout extent")
+    return x0, y0, ew, eh
+
+
+def encode_motion_absolute(x, y, extent, subpixel_scale=SUBPIXEL_SCALE):
+    """Map logical layout coordinates (x, y) into clamped unsigned (ix, iy, iw, ih)."""
+    ex, ey, ew, eh = extent
+    iw = max(1, int(round(ew * subpixel_scale)))
+    ih = max(1, int(round(eh * subpixel_scale)))
+    ix = int(round((float(x) - ex) * subpixel_scale))
+    iy = int(round((float(y) - ey) * subpixel_scale))
+    ix = max(0, min(iw, ix))
+    iy = max(0, min(ih, iy))
+    return ix, iy, iw, ih
 
 
 class VirtualPointer:
@@ -90,11 +118,11 @@ class VirtualPointer:
         return int(time.monotonic() * 1000) & 0xFFFFFFFF
 
     def move(self, x, y):
-        ex, ey, ew, eh = self.extent
+        ix, iy, iw, ih = encode_motion_absolute(x, y, self.extent)
         self.send(
             self.ptr,
             1,
-            struct.pack("<IIIII", self.now(), int(round(x - ex)), int(round(y - ey)), ew, eh),
+            struct.pack("<IIIII", self.now(), ix, iy, iw, ih),
         )
         self.send(self.ptr, 4)
 
@@ -114,19 +142,7 @@ class VirtualPointer:
 
 
 def layout_extent():
-    mons = json.loads(
-        subprocess.run(["hyprctl", "monitors", "-j"], capture_output=True, text=True, check=True).stdout
-    )
-    boxes = []
-    for m in mons:
-        s = m.get("scale") or 1
-        w, h = m["width"] / s, m["height"] / s
-        if m.get("transform", 0) % 2:
-            w, h = h, w
-        boxes.append((m["x"], m["y"], m["x"] + w, m["y"] + h))
-    x0 = min(b[0] for b in boxes)
-    y0 = min(b[1] for b in boxes)
-    return x0, y0, int(round(max(b[2] for b in boxes) - x0)), int(round(max(b[3] for b in boxes) - y0))
+    return compute_extent(list_monitors())
 
 
 def click(x, y, hover_only=False, button=BTN_LEFT):
