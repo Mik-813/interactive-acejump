@@ -5,7 +5,7 @@
   "version": "1.0.0",
   "author": "mik",
   "license": "MIT",
-  "description": "Vimium-style keyboard hints for UI elements and words in the focused window",
+  "description": "Vimium-style keyboard hints for UI elements and words across all monitors",
   "kinds": [
     "overlay"
   ],
