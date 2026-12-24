@@ -13,7 +13,7 @@ Captures the focused window with `grim`, detects interactive UI elements and tex
 - x86_64 Linux. An NVIDIA GPU (Pascal or newer) is optional; without one the daemon falls back to CPU.
 - About 3 GB of disk space in `~/.local/share/mik.widget-hints` for the Python venv, the CUDA wheels, and the ONNX models, plus a uv download cache in the same folder that can grow to about 7 GB (`./run.sh destroy` removes it all)
 
-`./run.sh setup` downloads the following. Nothing is installed system-wide and no `sudo` is needed.
+`./run.sh setup` downloads the following. Everything installs into your home folder; nothing needs root or is installed system-wide.
 - [uv](https://github.com/astral-sh/uv) 0.14.0, pinned and checked against its SHA-256
 - Python 3.12.16 (via uv)
 - From PyPI, installed from `requirements.lock`, which pins every package (transitive ones included) to one version and its sha256 hashes: `onnxruntime-gpu`, NVIDIA CUDA/cuDNN runtime wheels, `numpy`, `opencv-python-headless`, `rapidocr`. To change them, edit `requirements.in` and regenerate the lock with the command at the top of `requirements.lock`
