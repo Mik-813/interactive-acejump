@@ -5,17 +5,17 @@ import json
 import os
 import signal
 import socket
-import sys
 import threading
 import time
 import traceback
 
-from daemon.capture import capture_active_window
+from daemon.capture import box_to_monitor_coords, list_monitors, start_parallel_captures
 from daemon.detectors import VisionEngine
+from daemon.labels import make_monitor_labels
 from daemon import vpointer
 
 
-def _px_to_win_rect(px_rect, sx, sy):
+def _px_to_mon_rect(px_rect, sx, sy):
     x0, y0, x1, y1 = px_rect
     return [
         round(x0 * sx, 2),
@@ -26,57 +26,91 @@ def _px_to_win_rect(px_rect, sx, sy):
 
 
 class WordSession:
-    def __init__(self, session_id, img, info, lines, words, send_fn):
+    """Holds per-monitor images, word/line layouts, and lazy OCR queues for one summon."""
+
+    def __init__(self, session_id, send_fn):
         self.session_id = session_id
-        self.img = img
-        self.info = info
-        self.lines = lines
-        self.words = words
         self.send_fn = send_fn
-        self.cache = {}  # line_id -> {"text": str, "words": {wid: str}}
-        self.queued = set()
-        self.queue = collections.deque()
+        self.monitors = {}  # mon_name -> {"img", "info", "lines", "words", "cache"}
+        self.default_monitor = None
+        self.queued = set()  # (mon_name, line_id)
+        self.queue = collections.deque()  # (mon_name, line_id)
         self.cond = threading.Condition()
         self.closed = False
 
-    def enqueue_around(self, center_lid, radius=8):
-        n = len(self.lines)
-        if n == 0:
-            return
-        center_lid = max(0, min(n - 1, int(center_lid)))
-        order = [center_lid]
-        for d in range(1, radius + 1):
-            if center_lid + d < n:
-                order.append(center_lid + d)
-            if center_lid - d >= 0:
-                order.append(center_lid - d)
-
+    def add_monitor(self, mon_name, img, info, lines, words):
         with self.cond:
             if self.closed:
                 return
-            # Push high-priority lines to the front (in reverse so center_lid is popped first)
+            if self.default_monitor is None:
+                self.default_monitor = mon_name
+            self.monitors[mon_name] = {
+                "img": img,
+                "info": info,
+                "lines": lines,
+                "words": words,
+                "cache": {},
+            }
+
+    def resolve_monitor(self, mon_name):
+        if mon_name and mon_name in self.monitors:
+            return mon_name
+        return self.default_monitor
+
+    def enqueue_around(self, center_lid, radius=8, mon_name=None):
+        with self.cond:
+            if self.closed:
+                return
+            target = self.resolve_monitor(mon_name)
+            mdata = self.monitors.get(target)
+            if mdata is None:
+                return
+            n = len(mdata["lines"])
+            if n == 0:
+                return
+            center_lid = max(0, min(n - 1, int(center_lid)))
+            order = [center_lid]
+            for d in range(1, radius + 1):
+                if center_lid + d < n:
+                    order.append(center_lid + d)
+                if center_lid - d >= 0:
+                    order.append(center_lid - d)
+
             added = False
+            cache = mdata["cache"]
             for lid in reversed(order):
-                if lid not in self.cache and lid not in self.queued:
-                    self.queued.add(lid)
-                    self.queue.appendleft(lid)
+                key = (target, lid)
+                if lid not in cache and key not in self.queued:
+                    self.queued.add(key)
+                    self.queue.appendleft(key)
                     added = True
             if added:
                 self.cond.notify()
 
     def pop_batch(self, max_size=6):
+        """Return (mon_name, [line_id, ...]) for a single monitor, or None when closed."""
         with self.cond:
             while not self.closed and not self.queue:
                 self.cond.wait(timeout=1.0)
             if self.closed:
                 return None
+            first_mon = None
             batch = []
+            requeue = []
             while self.queue and len(batch) < max_size:
-                lid = self.queue.popleft()
-                self.queued.discard(lid)
-                if lid not in self.cache:
+                mon_name, lid = self.queue.popleft()
+                if first_mon is None:
+                    first_mon = mon_name
+                if mon_name != first_mon:
+                    requeue.append((mon_name, lid))
+                    continue
+                self.queued.discard((mon_name, lid))
+                mdata = self.monitors.get(mon_name)
+                if mdata is not None and lid not in mdata["cache"]:
                     batch.append(lid)
-            return batch
+            for item in reversed(requeue):
+                self.queue.appendleft(item)
+            return first_mon, batch
 
     def close(self):
         with self.cond:
@@ -87,17 +121,20 @@ class WordSession:
 
 
 class HintsDaemon:
-    def __init__(self, sock_path, models_dir):
+    def __init__(self, sock_path, models_dir, engine=None):
         self.sock_path = sock_path
         self.models_dir = models_dir
         self.engine_lock = threading.Lock()
-        t0 = time.perf_counter()
-        self.engine = VisionEngine(models_dir)
-        load_ms = (time.perf_counter() - t0) * 1000.0
-        print(
-            f"[hintsd] Ready in {load_ms:.0f}ms. Providers: {self.engine.providers_info()}",
-            flush=True,
-        )
+        if engine is not None:
+            self.engine = engine
+        else:
+            t0 = time.perf_counter()
+            self.engine = VisionEngine(models_dir)
+            load_ms = (time.perf_counter() - t0) * 1000.0
+            print(
+                f"[hintsd] Ready in {load_ms:.0f}ms. Providers: {self.engine.providers_info()}",
+                flush=True,
+            )
         self.session_seq = 0
         self.sessions_lock = threading.Lock()
         self.sessions = {}  # session_id -> WordSession
@@ -111,21 +148,28 @@ class HintsDaemon:
     def _start_ocr_worker(self, ws: WordSession):
         def worker():
             while not ws.closed and not self.shutdown_event.is_set():
-                batch = ws.pop_batch(max_size=6)
-                if batch is None:
+                popped = ws.pop_batch(max_size=6)
+                if popped is None:
                     break
-                if not batch:
+                mon_name, batch = popped
+                if not batch or not mon_name:
                     continue
+                with ws.cond:
+                    mdata = ws.monitors.get(mon_name)
+                    if mdata is None or ws.closed:
+                        continue
+                    img, lines, words = mdata["img"], mdata["lines"], mdata["words"]
                 try:
                     with self.engine_lock:
                         if ws.closed:
                             break
-                        res = self.engine.recognize_lines(ws.img, ws.lines, ws.words, batch)
+                        res = self.engine.recognize_lines(img, lines, words, batch)
                     if ws.closed:
                         break
                     with ws.cond:
-                        ws.cache.update(res)
-                    # Convert int keys to string keys for clean JSON
+                        mdata = ws.monitors.get(mon_name)
+                        if mdata is not None:
+                            mdata["cache"].update(res)
                     payload_lines = {
                         str(lid): {
                             "text": data["text"],
@@ -137,6 +181,7 @@ class HintsDaemon:
                         {
                             "event": "ocr",
                             "session_id": ws.session_id,
+                            "monitor": mon_name,
                             "lines": payload_lines,
                         }
                     )
@@ -147,6 +192,16 @@ class HintsDaemon:
         t = threading.Thread(target=worker, daemon=True)
         t.start()
 
+    def _register_word_session(self, ws):
+        with self.sessions_lock:
+            if len(self.sessions) >= 2:
+                oldest = sorted(self.sessions.keys())[:-1]
+                for old_id in oldest:
+                    old_ws = self.sessions.pop(old_id, None)
+                    if old_ws:
+                        old_ws.close()
+            self.sessions[ws.session_id] = ws
+
     def _close_session(self, session_id):
         with self.sessions_lock:
             ws = self.sessions.pop(session_id, None)
@@ -156,6 +211,23 @@ class HintsDaemon:
     def _handle_client(self, conn):
         send_lock = threading.Lock()
         owned_sessions = set()
+        scan_lock = threading.Lock()
+        active_scan_cancel = [None]  # mutable single-slot holder for current scan Event
+
+        def cancel_active_scan():
+            with scan_lock:
+                evt = active_scan_cancel[0]
+                if evt is not None:
+                    evt.set()
+                    active_scan_cancel[0] = None
+
+        def start_scan(target, *args):
+            cancel_active_scan()
+            cancel_evt = threading.Event()
+            with scan_lock:
+                active_scan_cancel[0] = cancel_evt
+            t = threading.Thread(target=target, args=(*args, cancel_evt), daemon=True)
+            t.start()
 
         def send_json(obj):
             data = (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
@@ -186,35 +258,47 @@ class HintsDaemon:
                         }
                     )
                 elif cmd == "elements":
-                    self._cmd_elements(send_json)
+                    sid = self._next_session_id()
+                    start_scan(self._scan_elements, sid, send_json)
                 elif cmd == "words":
-                    sid = self._cmd_words(send_json)
-                    if sid is not None:
-                        owned_sessions.add(sid)
+                    sid = self._next_session_id()
+                    ws = WordSession(sid, send_json)
+                    self._register_word_session(ws)
+                    owned_sessions.add(sid)
+                    self._start_ocr_worker(ws)
+                    start_scan(self._scan_words, ws, send_json)
                 elif cmd == "prioritize":
+                    # User picked a word; cancel unstarted secondary monitor scans to free GPU
+                    cancel_active_scan()
                     sid = req.get("session_id")
                     lid = req.get("line_id")
+                    mon_name = req.get("monitor")
                     radius = int(req.get("radius", 8))
                     with self.sessions_lock:
                         ws = self.sessions.get(sid)
                     if ws is not None and lid is not None:
-                        ws.enqueue_around(lid, radius=radius)
+                        ws.enqueue_around(lid, radius=radius, mon_name=mon_name)
                 elif cmd == "recognize":
+                    cancel_active_scan()
                     self._cmd_recognize(req, send_json)
                 elif cmd == "click":
+                    cancel_active_scan()
                     self._cmd_click(req, send_json)
                 elif cmd == "close_session":
+                    cancel_active_scan()
                     sid = req.get("session_id")
                     if sid is not None:
                         owned_sessions.discard(sid)
                         self._close_session(sid)
                 elif cmd == "quit":
+                    cancel_active_scan()
                     break
                 else:
                     send_json({"kind": "error", "message": f"Unknown command: {cmd}"})
         except Exception:
             traceback.print_exc()
         finally:
+            cancel_active_scan()
             for sid in list(owned_sessions):
                 self._close_session(sid)
             try:
@@ -226,123 +310,202 @@ class HintsDaemon:
             except Exception:
                 pass
 
-    def _cmd_elements(self, send_json):
+    def _scan_elements(self, sid, send_json, cancel_evt):
+        pool = None
         try:
-            t_start = time.perf_counter()
-            img, info, cap_ms = capture_active_window()
-            with self.engine_lock:
-                boxes, det_timing = self.engine.detect_elements(img)
-            sx, sy = info["scale_x"], info["scale_y"]
-            wx, wy = info["window"]["x"], info["window"]["y"]
-            items = []
-            for idx, b in enumerate(boxes):
-                rect = _px_to_win_rect(b, sx, sy)
-                items.append(
+            monitors = list_monitors()
+            mon_count = len(monitors)
+            pool, futures = start_parallel_captures(monitors)
+            emitted = 0
+
+            for idx, (mon, fut) in enumerate(futures):
+                if cancel_evt.is_set() or self.shutdown_event.is_set():
+                    break
+                t_mon = time.perf_counter()
+                try:
+                    img, info, cap_ms = fut.result()
+                except Exception as e:
+                    if idx == 0 and mon_count == 1:
+                        raise
+                    print(f"[hintsd] Capture failed on {mon['name']}: {e}", flush=True)
+                    continue
+                if cancel_evt.is_set() or self.shutdown_event.is_set():
+                    break
+
+                with self.engine_lock:
+                    if cancel_evt.is_set() or self.shutdown_event.is_set():
+                        break
+                    boxes, det_timing = self.engine.detect_elements(img)
+
+                if cancel_evt.is_set() or self.shutdown_event.is_set():
+                    break
+
+                labels = make_monitor_labels(len(boxes), idx, mon_count)
+                items = []
+                for item_idx, (b, lbl) in enumerate(zip(boxes, labels)):
+                    coords = box_to_monitor_coords(b, info)
+                    items.append(
+                        {
+                            "id": item_idx,
+                            "label": lbl,
+                            "rect": [coords["x"], coords["y"], coords["w"], coords["h"]],
+                            "cx": coords["cx"],
+                            "cy": coords["cy"],
+                        }
+                    )
+
+                total_ms = round((time.perf_counter() - t_mon) * 1000.0, 1)
+                emitted += 1
+                send_json(
                     {
-                        "id": idx,
-                        "rect": rect,
-                        "cx": round(wx + rect[0] + rect[2] * 0.5, 2),
-                        "cy": round(wy + rect[1] + rect[3] * 0.5, 2),
+                        "kind": "elements",
+                        "session_id": sid,
+                        "monitor": info["monitor"],
+                        "monitor_index": idx,
+                        "monitor_count": mon_count,
+                        "done": idx == mon_count - 1,
+                        "items": items,
+                        "timing_ms": {
+                            "capture_ms": round(cap_ms, 1),
+                            **det_timing,
+                            "total_ms": total_ms,
+                        },
                     }
                 )
-            total_ms = round((time.perf_counter() - t_start) * 1000.0, 1)
-            send_json(
-                {
-                    "kind": "elements",
-                    "session_id": self._next_session_id(),
-                    "window": info["window"],
-                    "monitor": info["monitor"],
-                    "items": items,
-                    "timing_ms": {
-                        "capture_ms": round(cap_ms, 1),
-                        **det_timing,
-                        "total_ms": total_ms,
-                    },
-                }
-            )
-        except Exception as e:
-            send_json({"kind": "error", "message": str(e)})
 
-    def _cmd_words(self, send_json):
+            if emitted == 0 and not cancel_evt.is_set() and not self.shutdown_event.is_set():
+                send_json({"kind": "error", "message": "Failed to capture any monitor"})
+        except Exception as e:
+            if not cancel_evt.is_set():
+                send_json({"kind": "error", "message": str(e)})
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=False, cancel_futures=True)
+
+    def _scan_words(self, ws, send_json, cancel_evt):
+        pool = None
         try:
-            t_start = time.perf_counter()
-            img, info, cap_ms = capture_active_window()
-            with self.engine_lock:
-                lines, words, det_timing = self.engine.detect_words(img)
-            sx, sy = info["scale_x"], info["scale_y"]
-            sid = self._next_session_id()
+            monitors = list_monitors()
+            mon_count = len(monitors)
+            pool, futures = start_parallel_captures(monitors)
+            emitted = 0
 
-            ws = WordSession(sid, img, info, lines, words, send_json)
-            with self.sessions_lock:
-                # Keep memory bounded: close any stale sessions beyond the last 2
-                if len(self.sessions) >= 2:
-                    oldest = sorted(self.sessions.keys())[:-1]
-                    for old_id in oldest:
-                        old_ws = self.sessions.pop(old_id, None)
-                        if old_ws:
-                            old_ws.close()
-                self.sessions[sid] = ws
-            self._start_ocr_worker(ws)
+            for idx, (mon, fut) in enumerate(futures):
+                if cancel_evt.is_set() or ws.closed or self.shutdown_event.is_set():
+                    break
+                t_mon = time.perf_counter()
+                try:
+                    img, info, cap_ms = fut.result()
+                except Exception as e:
+                    if idx == 0 and mon_count == 1:
+                        raise
+                    print(f"[hintsd] Capture failed on {mon['name']}: {e}", flush=True)
+                    continue
+                if cancel_evt.is_set() or ws.closed or self.shutdown_event.is_set():
+                    break
 
-            out_lines = [
-                {
-                    "id": ln["id"],
-                    "rect": _px_to_win_rect(ln["px_rect"], sx, sy),
-                    "word_ids": ln["word_ids"],
-                }
-                for ln in lines
-            ]
-            out_words = [
-                {
-                    "id": w["id"],
-                    "line_id": w["line_id"],
-                    "rect": _px_to_win_rect(w["px_rect"], sx, sy),
-                }
-                for w in words
-            ]
-            total_ms = round((time.perf_counter() - t_start) * 1000.0, 1)
-            send_json(
-                {
-                    "kind": "words",
-                    "session_id": sid,
-                    "window": info["window"],
-                    "monitor": info["monitor"],
-                    "lines": out_lines,
-                    "items": out_words,
-                    "timing_ms": {
-                        "capture_ms": round(cap_ms, 1),
-                        **det_timing,
-                        "total_ms": total_ms,
-                    },
-                }
-            )
-            return sid
+                with self.engine_lock:
+                    if cancel_evt.is_set() or ws.closed or self.shutdown_event.is_set():
+                        break
+                    lines, words, det_timing = self.engine.detect_words(img)
+
+                if cancel_evt.is_set() or ws.closed or self.shutdown_event.is_set():
+                    break
+
+                mon_name = info["monitor"]["name"]
+                ws.add_monitor(mon_name, img, info, lines, words)
+
+                sx, sy = info["scale_x"], info["scale_y"]
+                labels = make_monitor_labels(len(words), idx, mon_count)
+                out_lines = [
+                    {
+                        "id": ln["id"],
+                        "rect": _px_to_mon_rect(ln["px_rect"], sx, sy),
+                        "word_ids": ln["word_ids"],
+                    }
+                    for ln in lines
+                ]
+                out_words = [
+                    {
+                        "id": w["id"],
+                        "line_id": w["line_id"],
+                        "label": lbl,
+                        "rect": _px_to_mon_rect(w["px_rect"], sx, sy),
+                    }
+                    for w, lbl in zip(words, labels)
+                ]
+                total_ms = round((time.perf_counter() - t_mon) * 1000.0, 1)
+                emitted += 1
+                send_json(
+                    {
+                        "kind": "words",
+                        "session_id": ws.session_id,
+                        "monitor": info["monitor"],
+                        "monitor_index": idx,
+                        "monitor_count": mon_count,
+                        "done": idx == mon_count - 1,
+                        "lines": out_lines,
+                        "items": out_words,
+                        "timing_ms": {
+                            "capture_ms": round(cap_ms, 1),
+                            **det_timing,
+                            "total_ms": total_ms,
+                        },
+                    }
+                )
+
+            if emitted == 0 and not cancel_evt.is_set() and not ws.closed and not self.shutdown_event.is_set():
+                send_json({"kind": "error", "message": "Failed to capture any monitor"})
         except Exception as e:
-            send_json({"kind": "error", "message": str(e)})
-            return None
+            if not cancel_evt.is_set() and not ws.closed:
+                send_json({"kind": "error", "message": str(e)})
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=False, cancel_futures=True)
 
     def _cmd_recognize(self, req, send_json):
         sid = req.get("session_id")
         req_id = req.get("req_id", 0)
+        mon_name = req.get("monitor")
         line_ids = [int(x) for x in req.get("line_ids", [])]
         with self.sessions_lock:
             ws = self.sessions.get(sid)
         if ws is None:
-            send_json({"event": "ocr_sync", "session_id": sid, "req_id": req_id, "lines": {}})
+            send_json(
+                {
+                    "event": "ocr_sync",
+                    "session_id": sid,
+                    "monitor": mon_name,
+                    "req_id": req_id,
+                    "lines": {},
+                }
+            )
             return
 
         with ws.cond:
-            missing = [lid for lid in line_ids if lid not in ws.cache]
-        if missing:
+            target = ws.resolve_monitor(mon_name)
+            mdata = ws.monitors.get(target)
+            if mdata is None:
+                missing = []
+                img = lines = words = None
+            else:
+                missing = [lid for lid in line_ids if lid not in mdata["cache"]]
+                img, lines, words = mdata["img"], mdata["lines"], mdata["words"]
+
+        if missing and img is not None:
             with self.engine_lock:
-                res = self.engine.recognize_lines(ws.img, ws.lines, ws.words, missing)
+                res = self.engine.recognize_lines(img, lines, words, missing)
             with ws.cond:
-                ws.cache.update(res)
+                mdata = ws.monitors.get(target)
+                if mdata is not None:
+                    mdata["cache"].update(res)
 
         payload_lines = {}
         with ws.cond:
+            mdata = ws.monitors.get(target)
+            cache = mdata["cache"] if mdata is not None else {}
             for lid in line_ids:
-                data = ws.cache.get(lid)
+                data = cache.get(lid)
                 if data is not None:
                     payload_lines[str(lid)] = {
                         "text": data["text"],
@@ -352,6 +515,7 @@ class HintsDaemon:
             {
                 "event": "ocr_sync",
                 "session_id": sid,
+                "monitor": target,
                 "req_id": req_id,
                 "lines": payload_lines,
             }
@@ -379,8 +543,9 @@ class HintsDaemon:
         def _stop_handler(_sig, _frame):
             self.shutdown_event.set()
 
-        signal.signal(signal.SIGTERM, _stop_handler)
-        signal.signal(signal.SIGINT, _stop_handler)
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGTERM, _stop_handler)
+            signal.signal(signal.SIGINT, _stop_handler)
 
         try:
             while not self.shutdown_event.is_set():
@@ -409,7 +574,10 @@ def main():
     parser = argparse.ArgumentParser(description="mik.widget-hints CV/OCR daemon")
     parser.add_argument(
         "--socket",
-        default=os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "mik-widget-hints.sock"),
+        default=os.environ.get(
+            "MIK_HINTS_SOCK",
+            os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "mik-widget-hints.sock"),
+        ),
     )
     parser.add_argument(
         "--models-dir",

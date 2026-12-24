@@ -19,40 +19,48 @@ Item {
   property string phase: "idle"
   property string mode: "words"
   property int sessionId: -1
-  property var payload: null
+  // Per-monitor scan results keyed by monitor name:
+  // { [name]: { monitor, items, lines, labels, badgeRects } }
+  property var monitorData: ({})
+  property int dataRevision: 0
+  // Global label -> { monitorName, index } lookup built incrementally as monitors arrive
+  property var labelIndex: ({})
+  property var allLabels: []
+  property string focusedMonitorName: ""
+  property string activeMonitorName: ""
+  property int expectedMonitors: 0
+  property int receivedMonitors: 0
+  property int totalItemCount: 0
+
+  // Active monitor's items & lines during wordselect / copying
   property var items: []
   property var lines: []
-  property var labels: []
-  property var badgeRects: []
   property string typed: ""
   property int matchCount: 0
-
-  // Target monitor & window geometry (logical coordinates)
-  property string monitorName: ""
-  property int monitorX: 0
-  property int monitorY: 0
-  property int winX: 0
-  property int winY: 0
-  property int winW: 0
-  property int winH: 0
 
   // Pending click command (sent after overlay unmaps)
   property string pendingCommand: ""
   // Deferred restart flag if open() is called while previous client process is still exiting
   property bool pendingRestart: false
 
-  // Word-select mode state (indices into root.items)
+  // Word-select mode state (indices into active monitor's root.items)
   property int anchorIdx: 0
   property int cursorIdx: 0
   // Vim selection state: "none" | "word" | "line"
   property string visualMode: "none"
   property string vimCount: ""
   property string vimPending: ""
-  // Cache of recognized line OCR results: { [line_id]: { text, words: { [word_id]: str } } }
+  // Cache of recognized line OCR results: { ["<mon>:<line_id>"]: { text, words: { [word_id]: str } } }
   property var ocrCache: ({})
   property int ocrRevision: 0
+  property int recognizeReqSeq: 0
+  property int pendingRecognizeReqId: -1
 
   readonly property bool surfaceShown: phase === "hints" || phase === "wordselect" || phase === "copying"
+  readonly property string keyboardMonitorName:
+    (phase === "wordselect" || phase === "copying")
+      ? (activeMonitorName.length > 0 ? activeMonitorName : focusedMonitorName)
+      : focusedMonitorName
 
   // Inverted (foreground-filled) badges stay readable on both light and dark windows.
   property color labelBackground: Commons.Color.background
@@ -84,11 +92,17 @@ Item {
     actTimer.stop()
     root.mode = req.mode === "elements" ? "elements" : "words"
     root.sessionId = -1
-    root.payload = null
+    root.monitorData = ({})
+    root.dataRevision = root.dataRevision + 1
+    root.labelIndex = ({})
+    root.allLabels = []
+    root.focusedMonitorName = ""
+    root.activeMonitorName = ""
+    root.expectedMonitors = 0
+    root.receivedMonitors = 0
+    root.totalItemCount = 0
     root.items = []
     root.lines = []
-    root.labels = []
-    root.badgeRects = []
     root.typed = ""
     root.matchCount = 0
     root.anchorIdx = 0
@@ -98,6 +112,7 @@ Item {
     root.vimPending = ""
     root.ocrCache = ({})
     root.ocrRevision = 0
+    root.pendingRecognizeReqId = -1
     root.pendingCommand = ""
     root.phase = "loading"
     if (proc.running) {
@@ -135,7 +150,7 @@ Item {
     Quickshell.execDetached(["notify-send", "-a", "Hints", "-t", "2500", "Hints", msg])
   }
 
-  function makeLabels(n) {
+  function makeFallbackLabels(n) {
     var k = root.alphabet.length
     var len = 1
     while (Math.pow(k, len) < n) len++
@@ -152,9 +167,9 @@ Item {
     return out
   }
 
-  // Badge rects in window coordinates. Badges whose natural (centered) positions collide
-  // are merged into a group and laid out side by side, centered on the group's targets.
-  function layoutBadges(items, labels) {
+  // Badge rects in monitor-local logical coordinates. Badges whose natural (centered)
+  // positions collide are merged into a group and laid out side by side.
+  function layoutBadges(items, labels, boundsW, boundsH) {
     var gap = 2
     var pad = 2
     var hgt = Math.ceil(badgeMetrics.height) + 2
@@ -178,8 +193,8 @@ Item {
       }
       var n = g.members.length
       g.w = total
-      g.x = Math.max(0, Math.min(root.winW - total, sx / n - total / 2))
-      g.y = Math.max(0, Math.min(root.winH - hgt, sy / n - hgt / 2))
+      g.x = Math.max(0, Math.min(boundsW - total, sx / n - total / 2))
+      g.y = Math.max(0, Math.min(boundsH - hgt, sy / n - hgt / 2))
     }
 
     for (var gi = 0; gi < groups.length; gi++) place(groups[gi])
@@ -219,18 +234,31 @@ Item {
     return out
   }
 
-  function mergeOcrLines(linesMap) {
+  function ocrKey(monName, lineId) {
+    return String(monName || root.activeMonitorName || "") + ":" + String(lineId)
+  }
+
+  function mergeOcrLines(monName, linesMap) {
     if (!linesMap) return
     var cache = root.ocrCache
     var changed = false
     for (var key in linesMap) {
-      cache[String(key)] = linesMap[key]
+      cache[root.ocrKey(monName, key)] = linesMap[key]
       changed = true
     }
     if (changed) {
       root.ocrCache = cache
       root.ocrRevision = root.ocrRevision + 1
     }
+  }
+
+  function recomputeMatchCount() {
+    var prefix = root.typed
+    var count = 0
+    for (var i = 0; i < root.allLabels.length; i++) {
+      if (root.allLabels[i].indexOf(prefix) === 0) count++
+    }
+    root.matchCount = count
   }
 
   function handleLine(line) {
@@ -240,22 +268,24 @@ Item {
     // Async background OCR stream event
     if (msg.event === "ocr") {
       if (msg.session_id === root.sessionId) {
-        root.mergeOcrLines(msg.lines)
+        root.mergeOcrLines(msg.monitor, msg.lines)
       }
       return
     }
 
     // Synchronous recognize response (for copy)
-    if (msg.recognized !== undefined) {
-      root.mergeOcrLines(msg.recognized)
-      if (root.phase === "copying") {
+    if (msg.event === "ocr_sync" || msg.recognized !== undefined) {
+      if (msg.session_id !== undefined && msg.session_id !== root.sessionId) return
+      root.mergeOcrLines(msg.monitor, msg.lines !== undefined ? msg.lines : msg.recognized)
+      if (root.phase === "copying" && (msg.req_id === undefined || root.pendingRecognizeReqId < 0 || msg.req_id === root.pendingRecognizeReqId)) {
+        root.pendingRecognizeReqId = -1
         root.finishCopy()
       }
       return
     }
 
-    // Click / action completion
-    if (msg.done !== undefined) {
+    // Click / hover action completion (distinct from boolean stream `done`)
+    if (typeof msg.done === "string") {
       if (msg.done === "click" && !msg.ok) {
         root.notify("Could not click target")
       }
@@ -266,80 +296,139 @@ Item {
       return
     }
 
-    if (root.phase !== "loading") return
+    // Accept monitor stream messages while loading or already showing hints
+    if (root.phase !== "loading" && root.phase !== "hints") return
 
     if (msg.kind === "error") {
-      root.notify(msg.message || "Nothing to hint")
-      root.dismiss()
+      if (root.receivedMonitors === 0) {
+        root.notify(msg.message || "Nothing to hint")
+        root.dismiss()
+      }
       return
     }
-    if (!msg.items || msg.items.length === 0) {
-      root.notify(root.mode === "words" ? "No words found in this window" : "No elements found in this window")
+
+    if (msg.kind !== "elements" && msg.kind !== "words") return
+
+    var mon = msg.monitor || {}
+    var monName = mon.name || ""
+    if (!monName) return
+
+    if (root.sessionId < 0 && msg.session_id !== undefined) {
+      root.sessionId = msg.session_id
+    }
+    if (msg.monitor_count !== undefined && msg.monitor_count > 0) {
+      root.expectedMonitors = msg.monitor_count
+    }
+    if (root.focusedMonitorName === "") {
+      root.focusedMonitorName = monName
+    }
+
+    var monItems = msg.items || []
+    var monLines = msg.lines || []
+    var monLabels = []
+    var fallback = null
+    for (var i = 0; i < monItems.length; i++) {
+      var lbl = monItems[i].label
+      if (!lbl) {
+        if (!fallback) fallback = root.makeFallbackLabels(monItems.length)
+        lbl = fallback[i]
+      }
+      monLabels.push(lbl)
+    }
+
+    var monW = mon.w || 1920
+    var monH = mon.h || 1080
+    var monBadges = root.layoutBadges(monItems, monLabels, monW, monH)
+
+    // Store monitor entry without mutating any already-arrived monitors
+    var mdata = root.monitorData
+    mdata[monName] = {
+      monitor: mon,
+      items: monItems,
+      lines: monLines,
+      labels: monLabels,
+      badgeRects: monBadges
+    }
+    root.monitorData = mdata
+
+    var lidx = root.labelIndex
+    var all = root.allLabels
+    for (var j = 0; j < monLabels.length; j++) {
+      lidx[monLabels[j]] = { monitorName: monName, index: j }
+      all.push(monLabels[j])
+    }
+    root.labelIndex = lidx
+    root.allLabels = all
+
+    root.receivedMonitors = root.receivedMonitors + 1
+    root.totalItemCount = root.totalItemCount + monItems.length
+    root.recomputeMatchCount()
+    root.dataRevision = root.dataRevision + 1
+
+    if (msg.done && root.totalItemCount === 0) {
+      root.notify(root.mode === "words" ? "No words found on screen" : "No elements found on screen")
       root.dismiss()
       return
     }
 
-    root.payload = msg
-    root.sessionId = msg.session_id !== undefined ? msg.session_id : -1
-    root.monitorName = msg.monitor.name
-    root.monitorX = msg.monitor.x
-    root.monitorY = msg.monitor.y
-    root.winX = msg.window.x
-    root.winY = msg.window.y
-    root.winW = msg.window.w
-    root.winH = msg.window.h
-    root.lines = msg.lines || []
-    root.labels = root.makeLabels(msg.items.length)
-    root.badgeRects = root.layoutBadges(msg.items, root.labels)
-    root.items = msg.items
-    root.typed = ""
-    root.matchCount = msg.items.length
-    root.phase = "hints"
+    // Show hints as soon as the first (focused) monitor finishes scanning
+    if (root.phase === "loading") {
+      root.phase = "hints"
+    }
   }
 
   function typeKey(ch, shifted) {
     var next = root.typed + ch
     var count = 0
-    var last = -1
-    for (var i = 0; i < root.labels.length; i++) {
-      if (root.labels[i].indexOf(next) === 0) {
+    var lastLabel = ""
+    for (var i = 0; i < root.allLabels.length; i++) {
+      var lbl = root.allLabels[i]
+      if (lbl.indexOf(next) === 0) {
         count++
-        last = i
+        lastLabel = lbl
       }
     }
     if (count === 0) return
     root.typed = next
     root.matchCount = count
-    if (count === 1 && root.labels[last] === next)
-      root.pick(last, shifted)
+    if (count === 1 && lastLabel === next) {
+      var hit = root.labelIndex[lastLabel]
+      if (hit) root.pick(hit.monitorName, hit.index, shifted)
+    }
   }
 
-  function prioritizeLine(lineId, radius) {
+  function prioritizeLine(monName, lineId, radius) {
     if (root.sessionId < 0 || lineId === undefined || lineId < 0) return
     root.sendJson({
       cmd: "prioritize",
       session_id: root.sessionId,
+      monitor: monName || root.activeMonitorName,
       line_id: lineId,
       radius: radius || 8
     })
   }
 
-  function pick(index, shifted) {
-    var item = root.items[index]
+  function pick(monName, index, shifted) {
+    var entry = root.monitorData[monName]
+    if (!entry) return
+    var item = entry.items[index]
     if (!item) return
 
     if (root.mode === "words") {
+      root.activeMonitorName = monName
+      root.items = entry.items
+      root.lines = entry.lines
       root.anchorIdx = index
       root.cursorIdx = index
       root.visualMode = "none"
       root.vimCount = ""
       root.vimPending = ""
       root.phase = "wordselect"
-      root.prioritizeLine(item.line_id, 10)
+      root.prioritizeLine(monName, item.line_id, 10)
       return
     }
 
-    // Elements mode: unmap overlay first so focus returns to the target window, then click/hover.
+    // Elements mode: unmap all overlays first so focus returns to the target window, then click/hover.
     root.pendingCommand = JSON.stringify({
       cmd: "click",
       x: item.cx,
@@ -408,7 +497,7 @@ Item {
       root.anchorIdx = nextIdx
     }
     var target = root.items[nextIdx]
-    if (target) root.prioritizeLine(target.line_id, 8)
+    if (target) root.prioritizeLine(root.activeMonitorName, target.line_id, 8)
   }
 
   function handleWordSelectKey(event) {
@@ -635,7 +724,7 @@ Item {
     var outLines = []
     for (var li = 0; li < lineOrder.length; li++) {
       var lid = lineOrder[li]
-      var entry = root.ocrCache[String(lid)]
+      var entry = root.ocrCache[root.ocrKey(root.activeMonitorName, lid)]
       if (!entry) continue
       var lineObj = root.lines[lid]
       var picked = byLine[lid]
@@ -660,16 +749,20 @@ Item {
     var lids = root.selectedLineIds()
     var missing = []
     for (var i = 0; i < lids.length; i++) {
-      if (!root.ocrCache[String(lids[i])]) missing.push(lids[i])
+      if (!root.ocrCache[root.ocrKey(root.activeMonitorName, lids[i])]) missing.push(lids[i])
     }
     if (missing.length === 0) {
       root.finishCopy()
       return
     }
     root.phase = "copying"
+    root.recognizeReqSeq = root.recognizeReqSeq + 1
+    root.pendingRecognizeReqId = root.recognizeReqSeq
     root.sendJson({
       cmd: "recognize",
       session_id: root.sessionId,
+      monitor: root.activeMonitorName,
+      req_id: root.pendingRecognizeReqId,
       line_ids: missing
     })
   }
@@ -718,16 +811,39 @@ Item {
     PanelWindow {
       id: panel
       required property var modelData
+      readonly property string screenName: modelData.name || ""
+      readonly property var monEntry: {
+        root.dataRevision
+        return root.monitorData[screenName] || null
+      }
+      readonly property var monItems: monEntry ? monEntry.items : []
+      readonly property var monLabels: monEntry ? monEntry.labels : []
+      readonly property var monBadgeRects: monEntry ? monEntry.badgeRects : []
+      readonly property bool isKeyboardOwner: screenName === root.keyboardMonitorName
+      readonly property bool isWordSelectScreen:
+        (root.phase === "wordselect" || root.phase === "copying") && screenName === root.activeMonitorName
+
       screen: modelData
-      visible: root.surfaceShown && modelData.name === root.monitorName
+      visible: {
+        if (!root.surfaceShown) return false
+        if (root.phase === "hints") {
+          return isKeyboardOwner || monEntry !== null
+        }
+        return isWordSelectScreen
+      }
       anchors { top: true; bottom: true; left: true; right: true }
       color: "transparent"
       WlrLayershell.namespace: "mik-widget-hints"
       WlrLayershell.layer: WlrLayer.Overlay
-      WlrLayershell.keyboardFocus: WlrKeyboardFocus.Exclusive
+      WlrLayershell.keyboardFocus: isKeyboardOwner ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
       exclusionMode: ExclusionMode.Ignore
 
-      onVisibleChanged: if (visible) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+      onVisibleChanged: {
+        if (visible && isKeyboardOwner) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+      }
+      onIsKeyboardOwnerChanged: {
+        if (visible && isKeyboardOwner) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+      }
 
       MouseArea {
         anchors.fill: parent
@@ -737,7 +853,7 @@ Item {
       Item {
         id: keyCatcher
         anchors.fill: parent
-        focus: true
+        focus: panel.isKeyboardOwner
         Keys.onPressed: event => {
           event.accepted = true
           if (root.phase === "wordselect") {
@@ -747,8 +863,12 @@ Item {
           if (event.key === Qt.Key_Escape) { root.dismiss(); return }
           if (root.phase !== "hints") return
           if (event.key === Qt.Key_Backspace) {
-            if (root.typed.length > 0) root.typed = root.typed.slice(0, -1)
-            else root.dismiss()
+            if (root.typed.length > 0) {
+              root.typed = root.typed.slice(0, -1)
+              root.recomputeMatchCount()
+            } else {
+              root.dismiss()
+            }
             return
           }
           var ch = (event.text || "").toLowerCase()
@@ -757,27 +877,15 @@ Item {
         }
       }
 
-      // 1:1 container anchored to the exact target window position and size.
+      // Full-monitor 1:1 container in monitor-local logical coordinates.
       Item {
-        id: windowFrame
-        x: root.winX - root.monitorX
-        y: root.winY - root.monitorY
-        width: root.winW
-        height: root.winH
+        id: monitorFrame
+        anchors.fill: parent
         clip: true
 
-        // Subtle 1px frame showing the exact target window bounds
-        Rectangle {
-          anchors.fill: parent
-          color: "transparent"
-          border.color: root.selectionColor
-          border.width: 1
-          opacity: 0.35
-        }
-
-        // Word-selection highlights (1:1 over detected word boxes)
+        // Word-selection highlights (1:1 over detected word boxes on the active monitor)
         Repeater {
-          model: (root.phase === "wordselect" || root.phase === "copying") ? root.items : []
+          model: panel.isWordSelectScreen ? root.items : []
           Rectangle {
             required property var modelData
             required property int index
@@ -799,18 +907,18 @@ Item {
           }
         }
 
-        // Hint badges (elements or words)
+        // Hint badges for this monitor (elements or words)
         Repeater {
-          model: root.phase === "hints" ? root.items : []
+          model: root.phase === "hints" ? panel.monItems : []
           Rectangle {
             required property var modelData
             required property int index
-            readonly property string label: root.labels[index] || ""
+            readonly property string label: panel.monLabels[index] || ""
             readonly property bool matches: label.indexOf(root.typed) === 0
-            readonly property var slot: root.badgeRects[index] || null
+            readonly property var slot: panel.monBadgeRects[index] || null
             visible: matches
-            x: slot ? slot.x : Math.round(Math.max(0, Math.min(windowFrame.width - width, modelData.rect[0] + (modelData.rect[2] - width) / 2)))
-            y: slot ? slot.y : Math.round(Math.max(0, Math.min(windowFrame.height - height, modelData.rect[1] + (modelData.rect[3] - height) / 2)))
+            x: slot ? slot.x : Math.round(Math.max(0, Math.min(monitorFrame.width - width, modelData.rect[0] + (modelData.rect[2] - width) / 2)))
+            y: slot ? slot.y : Math.round(Math.max(0, Math.min(monitorFrame.height - height, modelData.rect[1] + (modelData.rect[3] - height) / 2)))
             width: slot ? slot.w : badgeText.implicitWidth + 6
             height: slot ? slot.h : badgeText.implicitHeight + 2
             radius: 3
@@ -833,9 +941,9 @@ Item {
         }
       }
 
-      // Bottom status & preview bar during word selection
+      // Bottom status & preview bar during word selection (shown on the active monitor)
       Rectangle {
-        visible: root.phase === "wordselect" || root.phase === "copying"
+        visible: panel.isWordSelectScreen
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottom: parent.bottom
         anchors.bottomMargin: Style.space(24)

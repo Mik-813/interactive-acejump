@@ -21,12 +21,113 @@ def _select_providers():
     return ["CPUExecutionProvider"]
 
 
+def _cuda_ep_options():
+    """CUDA EP options: heuristic cuDNN search + exact-size arena save ~500 MiB VRAM at 1080p."""
+    return {
+        "cudnn_conv_algo_search": "HEURISTIC",
+        "arena_extend_strategy": "kSameAsRequested",
+    }
+
+
 def _icon_providers():
-    """Providers for icon_detect. The default exhaustive cuDNN search uses more time and memory."""
+    """Providers for icon_detect."""
     return [
-        (p, {"cudnn_conv_algo_search": "HEURISTIC"}) if p == "CUDAExecutionProvider" else p
+        (p, _cuda_ep_options()) if p == "CUDAExecutionProvider" else p
         for p in _select_providers()
     ]
+
+
+def compute_tiles(iw, ih, tile_size=1920, overlap=192):
+    """Return list of (x0, y0, x1, y1) native-pixel tiles covering iw x ih with overlap.
+
+    When iw <= tile_size and ih <= tile_size, returns a single full-frame tile [(0, 0, iw, ih)].
+    """
+    if iw <= 0 or ih <= 0:
+        return []
+    tile_size = max(64, int(tile_size))
+    overlap = max(0, min(int(overlap), tile_size - 32))
+
+    def _axis_spans(length):
+        if length <= tile_size:
+            return [(0, length)]
+        step = tile_size - overlap
+        spans = []
+        pos = 0
+        while True:
+            end = min(length, pos + tile_size)
+            start = max(0, end - tile_size)
+            spans.append((start, end))
+            if end >= length:
+                break
+            pos += step
+        return spans
+
+    xs = _axis_spans(iw)
+    ys = _axis_spans(ih)
+    return [(x0, y0, x1, y1) for y0, y1 in ys for x0, x1 in xs]
+
+
+def nms_boxes(boxes, scores, iou_thresh=0.3):
+    """Apply NMS to [x0, y0, x1, y1] boxes with matching confidence scores."""
+    if not boxes:
+        return []
+    xywh = [[b[0], b[1], b[2] - b[0], b[3] - b[1]] for b in boxes]
+    idxs = cv2.dnn.NMSBoxes(xywh, [float(s) for s in scores], 0.0, iou_thresh)
+    if len(idxs) == 0:
+        return []
+    idxs = np.array(idxs).reshape(-1)
+    return [boxes[int(i)] for i in idxs]
+
+
+def merge_tiled_text_boxes(boxes, iou_thresh=0.35, contain_thresh=0.75, seam_gap=4.0):
+    """Deduplicate overlapping tile text boxes and stitch lines split across a tile seam."""
+    if not boxes:
+        return []
+    ordered = sorted(boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), reverse=True)
+    kept = []
+    for b in ordered:
+        dup = False
+        for k in kept:
+            if _box_iou(b, k) > iou_thresh or _containment(b, k) > contain_thresh:
+                dup = True
+                break
+        if not dup:
+            kept.append([float(b[0]), float(b[1]), float(b[2]), float(b[3])])
+
+    changed = True
+    while changed:
+        changed = False
+        kept.sort(key=lambda b: (b[1], b[0]))
+        out = []
+        used = [False] * len(kept)
+        for i in range(len(kept)):
+            if used[i]:
+                continue
+            cur = kept[i]
+            for j in range(i + 1, len(kept)):
+                if used[j]:
+                    continue
+                other = kept[j]
+                h1 = cur[3] - cur[1]
+                h2 = other[3] - other[1]
+                min_h = min(h1, h2)
+                if min_h <= 0.0:
+                    continue
+                y_ov = min(cur[3], other[3]) - max(cur[1], other[1])
+                if y_ov > 0.6 * min_h and max(h1, h2) <= 1.6 * min_h:
+                    x_ov = min(cur[2], other[2]) - max(cur[0], other[0])
+                    if x_ov >= -seam_gap:
+                        cur = [
+                            min(cur[0], other[0]),
+                            min(cur[1], other[1]),
+                            max(cur[2], other[2]),
+                            max(cur[3], other[3]),
+                        ]
+                        used[j] = True
+                        changed = True
+            out.append(cur)
+        kept = out
+    return kept
 
 
 def _box_iou(a, b):
@@ -188,19 +289,19 @@ def _join_tokens(tokens):
 
 
 ICON_MODEL_FILE = "icon_detect_v2.onnx"
-# Input pixel budgets for icon_detect. 1920x1080 fits the GPU budget at 1280 px wide;
-# the CPU budget trades some recall for latency.
-ICON_MAX_PIXELS_GPU = 950_000
-ICON_MAX_PIXELS_CPU = 400_000
+# Native single-pass ceiling; monitors up to 1920px (e.g. 1920x1080) run in one
+# unscaled 1:1 pass, while larger monitors (1440p/4K) run overlapping native tiles.
+DEFAULT_MAX_TILE_SIDE = 1920
+DEFAULT_TILE_OVERLAP = 192
 
 
 class VisionEngine:
     """Holds warm ONNX sessions for UI element detection and PP-OCRv5 mobile det/rec."""
 
-    def __init__(self, models_dir, icon_long_edge=1280, det_limit_side=960):
+    def __init__(self, models_dir, max_tile_side=DEFAULT_MAX_TILE_SIDE, tile_overlap=DEFAULT_TILE_OVERLAP):
         self.models_dir = models_dir
-        self.icon_long_edge = icon_long_edge
-        self.det_limit_side = det_limit_side
+        self.max_tile_side = int(max_tile_side)
+        self.tile_overlap = int(tile_overlap)
 
         icon_path = os.path.join(models_dir, ICON_MODEL_FILE)
         if not os.path.isfile(icon_path):
@@ -212,14 +313,17 @@ class VisionEngine:
         self.icon_input_name = self.icon_sess.get_inputs()[0].name
 
         use_cuda = "CUDAExecutionProvider" in self.icon_sess.get_providers()
-        self.icon_max_pixels = ICON_MAX_PIXELS_GPU if use_cuda else ICON_MAX_PIXELS_CPU
+        cuda_opts = _cuda_ep_options()
         self.ocr = RapidOCR(
             params={
                 "EngineConfig.onnxruntime.use_cuda": use_cuda,
+                "EngineConfig.onnxruntime.cuda_ep_cfg.cudnn_conv_algo_search": cuda_opts["cudnn_conv_algo_search"],
+                "EngineConfig.onnxruntime.cuda_ep_cfg.arena_extend_strategy": cuda_opts["arena_extend_strategy"],
+                "Global.max_side_len": max(4096, self.max_tile_side),
                 "Det.ocr_version": OCRVersion.PPOCRV5,
                 "Det.model_type": ModelType.MOBILE,
                 "Det.limit_type": "max",
-                "Det.limit_side_len": det_limit_side,
+                "Det.limit_side_len": self.max_tile_side,
                 "Rec.ocr_version": OCRVersion.PPOCRV5,
                 "Rec.model_type": ModelType.MOBILE,
                 "Rec.rec_batch_num": 6,
@@ -246,22 +350,20 @@ class VisionEngine:
             else [],
         }
 
-    def detect_icons(self, img_bgr, conf=0.02, iou=0.3):
-        """Run OmniParser v2 icon_detect ONNX. Returns list of [x0, y0, x1, y1] in pixels."""
-        ih, iw = img_bgr.shape[:2]
-        scale = min(self.icon_long_edge / max(ih, iw), (self.icon_max_pixels / (ih * iw)) ** 0.5)
-        nw = max(32, int(round(iw * scale / 32.0)) * 32)
-        nh = max(32, int(round(ih * scale / 32.0)) * 32)
-        resized = cv2.resize(img_bgr, (nw, nh), interpolation=cv2.INTER_AREA)
-        inp = resized[:, :, ::-1].transpose(2, 0, 1)[None].astype(np.float32) * (1.0 / 255.0)
-        inp = np.ascontiguousarray(inp)
+    def _detect_icons_tile(self, crop_bgr, x0_off, y0_off, img_area, conf, iou):
+        """Run icon_detect at native 1:1 resolution on one tile (right/bottom padded to /32)."""
+        ch, cw = crop_bgr.shape[:2]
+        pw = ((cw + 31) // 32) * 32
+        ph = ((ch + 31) // 32) * 32
+        inp = np.zeros((1, 3, ph, pw), dtype=np.float32)
+        inp[0, :, :ch, :cw] = crop_bgr[:, :, ::-1].transpose(2, 0, 1).astype(np.float32) * (1.0 / 255.0)
 
         out = self.icon_sess.run(None, {self.icon_input_name: inp})[0]
         preds = out[0].T  # (N, 5): cx, cy, w, h, conf
         scores = preds[:, 4]
         keep_mask = scores > conf
         if not np.any(keep_mask):
-            return []
+            return [], []
 
         preds = preds[keep_mask]
         scores = scores[keep_mask]
@@ -271,44 +373,77 @@ class VisionEngine:
         )
         idxs = cv2.dnn.NMSBoxes(xywh.tolist(), scores.tolist(), conf, iou)
         if len(idxs) == 0:
-            return []
+            return [], []
         idxs = np.array(idxs).reshape(-1)
-        xywh = xywh[idxs]
 
-        sx = iw / nw
-        sy = ih / nh
-        img_area = float(iw * ih)
         boxes = []
-        for x, y, w, h in xywh:
-            x0 = max(0.0, float(x * sx))
-            y0 = max(0.0, float(y * sy))
-            x1 = min(float(iw), float((x + w) * sx))
-            y1 = min(float(ih), float((y + h) * sy))
-            bw, bh = x1 - x0, y1 - y0
+        kept_scores = []
+        for idx in idxs:
+            x, y, w, h = xywh[idx]
+            bx0 = max(0.0, float(x)) + x0_off
+            by0 = max(0.0, float(y)) + y0_off
+            bx1 = min(float(cw), float(x + w)) + x0_off
+            by1 = min(float(ch), float(y + h)) + y0_off
+            bw, bh = bx1 - bx0, by1 - by0
             if bw < 6.0 or bh < 6.0:
                 continue
             if (bw * bh) / img_area > 0.80:
                 continue
-            boxes.append([x0, y0, x1, y1])
-        return boxes
+            boxes.append([bx0, by0, bx1, by1])
+            kept_scores.append(float(scores[idx]))
+        return boxes, kept_scores
 
-    def detect_text_lines(self, img_bgr):
-        """Run PP-OCRv5 mobile DB text detector. Returns axis-aligned [x0, y0, x1, y1] boxes."""
-        res = self.ocr(img_bgr, use_det=True, use_cls=False, use_rec=False)
+    def detect_icons(self, img_bgr, conf=0.02, iou=0.3):
+        """Run OmniParser v2 icon_detect ONNX at native resolution. Returns [x0, y0, x1, y1] boxes."""
+        ih, iw = img_bgr.shape[:2]
+        if ih <= 0 or iw <= 0:
+            return []
+        img_area = float(iw * ih)
+        tiles = compute_tiles(iw, ih, self.max_tile_side, self.tile_overlap)
+        if len(tiles) == 1:
+            boxes, _ = self._detect_icons_tile(img_bgr, 0, 0, img_area, conf, iou)
+            return boxes
+
+        all_boxes = []
+        all_scores = []
+        for tx0, ty0, tx1, ty1 in tiles:
+            crop = img_bgr[ty0:ty1, tx0:tx1]
+            t_boxes, t_scores = self._detect_icons_tile(crop, tx0, ty0, img_area, conf, iou)
+            all_boxes.extend(t_boxes)
+            all_scores.extend(t_scores)
+        return nms_boxes(all_boxes, all_scores, iou_thresh=iou)
+
+    def _detect_text_tile(self, crop_bgr, x0_off, y0_off):
+        res = self.ocr(crop_bgr, use_det=True, use_cls=False, use_rec=False)
         if res is None or res.boxes is None or len(res.boxes) == 0:
             return []
-        ih, iw = img_bgr.shape[:2]
+        ch, cw = crop_bgr.shape[:2]
         boxes = []
         for quad in res.boxes:
             xs = quad[:, 0]
             ys = quad[:, 1]
-            x0 = max(0.0, float(xs.min()))
-            y0 = max(0.0, float(ys.min()))
-            x1 = min(float(iw), float(xs.max()))
-            y1 = min(float(ih), float(ys.max()))
+            x0 = max(0.0, float(xs.min())) + x0_off
+            y0 = max(0.0, float(ys.min())) + y0_off
+            x1 = min(float(cw), float(xs.max())) + x0_off
+            y1 = min(float(ch), float(ys.max())) + y0_off
             if (x1 - x0) >= 3.0 and (y1 - y0) >= 4.0:
                 boxes.append([x0, y0, x1, y1])
         return boxes
+
+    def detect_text_lines(self, img_bgr):
+        """Run PP-OCRv5 mobile DB text detector at native resolution. Returns [x0, y0, x1, y1] boxes."""
+        ih, iw = img_bgr.shape[:2]
+        if ih <= 0 or iw <= 0:
+            return []
+        tiles = compute_tiles(iw, ih, self.max_tile_side, self.tile_overlap)
+        if len(tiles) == 1:
+            return self._detect_text_tile(img_bgr, 0, 0)
+
+        raw_boxes = []
+        for tx0, ty0, tx1, ty1 in tiles:
+            crop = img_bgr[ty0:ty1, tx0:tx1]
+            raw_boxes.extend(self._detect_text_tile(crop, tx0, ty0))
+        return merge_tiled_text_boxes(raw_boxes)
 
     def detect_elements(self, img_bgr):
         """Detect clickable UI elements: OmniParser icon_detect + text-line boxes, deduped."""

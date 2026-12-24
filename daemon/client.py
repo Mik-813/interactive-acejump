@@ -7,7 +7,10 @@ import sys
 import threading
 import time
 
-SOCK_PATH = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "mik-widget-hints.sock")
+SOCK_PATH = os.environ.get(
+    "MIK_HINTS_SOCK",
+    os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "mik-widget-hints.sock"),
+)
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -21,6 +24,10 @@ def connect_or_start(sock_path=SOCK_PATH):
         return _try()
     except OSError:
         pass
+
+    # Do not auto-start the default production daemon when an explicit custom socket is configured.
+    if os.environ.get("MIK_HINTS_SOCK"):
+        raise RuntimeError(f"hintsd is not listening on {sock_path}")
 
     run_sh = os.path.join(ROOT_DIR, "run.sh")
     if os.path.isfile(run_sh):

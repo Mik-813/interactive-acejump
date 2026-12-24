@@ -2,7 +2,7 @@
 
 Computer-vision Vimium-style keyboard hints for Omarchy / Hyprland.
 
-Captures the focused window with `grim`, detects interactive UI elements and text in under 0.25s on GPU (no AT-SPI / accessibility tree required), and renders a 1:1 overlay anchored to the target window.
+Captures every active monitor in parallel with `grim` at full native resolution, detects interactive UI elements and text on GPU (no AT-SPI / accessibility tree required), and renders 1:1 overlays across all monitors. The focused monitor is scanned first so its hints appear and accept keyboard input immediately while other monitors stream in.
 
 ![Widget Hints preview](preview.png)
 
@@ -37,7 +37,7 @@ o.bind("SUPER + A", "Word hints (select text)", "omarchy-shell shell summon mik.
 
 ## Usage
 
-Press a binding, then type the hint letters shown over the target. `Esc` cancels. The daemon starts automatically the first time you summon the overlay.
+Press a binding, then type the hint letters shown over any target on any monitor. The focused monitor appears first and is immediately usable; hints on other monitors stream in as they finish without changing any labels already on screen. `Esc` dismisses all overlays. The daemon starts automatically the first time you summon the overlay.
 
 ## Removal
 
@@ -51,14 +51,19 @@ Then delete the two `o.bind(...)` lines from `~/.config/hypr/bindings.lua`.
 
 ## Models & Pipeline
 
+- **Multi-monitor capture & streaming**:
+  - Discovers all enabled monitors (focused monitor first) and captures them in parallel at full native resolution with `grim -o <output>`.
+  - Runs icon and text detection at full 1:1 native pixel resolution (no downscaling to 1280/960 px; displays wider or taller than 1920 px are automatically split into overlapping native-resolution tiles and merged with NMS).
+  - Assigns each monitor a disjoint prefix partition of the hint alphabet so labels are globally unique, prefix-free, and never shift when later monitors finish scanning.
+  - Converts each monitor's physical pixel detections to monitor-local logical coordinates for rendering and global compositor coordinates for mixed-scale pointer actions.
 - **UI Elements (`SUPER + CTRL + F`)**:
   - [OmniParser v2 `icon_detect`](https://huggingface.co/microsoft/OmniParser-v2.0) (YOLO11m ONNX, AGPL-3.0 weights) for buttons, icons, tabs, inputs, and controls.
   - [PaddleOCR PP-OCRv5 Mobile](https://github.com/PaddlePaddle/PaddleOCR) text detection (via `rapidocr`) unioned with icon boxes so clickable text links and menu items are always labeled.
-  - Picking a hint unmaps the overlay and clicks the target via Wayland `zwlr_virtual_pointer_v1` (hold `Shift` on the final key to hover without clicking).
+  - Picking a hint on any monitor unmaps all overlays and clicks the target via Wayland `zwlr_virtual_pointer_v1` (hold `Shift` on the final key to hover without clicking).
 - **Words & Text Selection (`SUPER + A`)**:
-  - PP-OCRv5 Mobile text detection + fast vertical-projection word splitting produces instant word boxes without waiting for full-screen OCR.
-  - Picking a word enters selection mode and starts lazy priority-queue OCR expanding outward from the selected line while you adjust the selection.
-  - `Shift + Arrows` / `Shift + h/j/k/l` / `Shift + Home/End` extend the selection; plain arrows move the cursor; `Ctrl+C`, `y`, or `Enter` copies the recognized text to the clipboard via `wl-copy`; `Esc` cancels.
+  - PP-OCRv5 Mobile text detection + fast vertical-projection word splitting produces instant word boxes across every monitor without waiting for full-screen OCR.
+  - Picking a word on any monitor focuses word-selection mode on that monitor and starts lazy priority-queue OCR expanding outward from the selected line while you adjust the selection.
+  - Vim motions (`hjkl`, `w`/`W`/`b`/`B`/`e`/`E`, `0`/`^`/`$`, `gg`/`G`, `v`/`V`, `o`) and arrows / `Shift + Arrows` adjust the selection; `Ctrl+C`, `y`/`Y`, or `Enter` copies the recognized text to the clipboard via `wl-copy`; `Esc` cancels and dismisses all overlays.
 
 ## Keybindings
 
