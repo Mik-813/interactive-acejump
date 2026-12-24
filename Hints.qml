@@ -284,8 +284,8 @@ Item {
       return
     }
 
-    // Click / action completion
-    if (msg.done !== undefined) {
+    // Click / hover action completion (distinct from boolean stream `done`)
+    if (typeof msg.done === "string") {
       if (msg.done === "click" && !msg.ok) {
         root.notify("Could not click target")
       }
