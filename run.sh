@@ -15,6 +15,9 @@ SOCK_PATH="${XDG_RUNTIME_DIR:-/tmp}/mik-widget-hints.sock"
 SERVICE_NAME="mik-widget-hints.service"
 SERVICE_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$SERVICE_NAME"
 
+PYTHON_VERSION="3.12.16"
+LOCK_FILE="$ROOT_DIR/requirements.lock"
+
 UV_VERSION="0.14.0"
 UV_SHA256="5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9"
 
@@ -87,23 +90,20 @@ cmd_setup() {
   migrate_legacy
   ensure_uv
 
+  if [ -x "$PYTHON_BIN" ] && [ "$("$PYTHON_BIN" -c 'import platform; print(platform.python_version())')" != "$PYTHON_VERSION" ]; then
+    info "Recreating the Python environment on Python $PYTHON_VERSION..."
+    rm -rf "$VENV_DIR"
+  fi
   if [ ! -x "$PYTHON_BIN" ]; then
-    info "Creating isolated Python 3.12 environment in $VENV_DIR..."
-    "$UV_BIN" venv -q --python 3.12 "$VENV_DIR"
+    info "Creating isolated Python $PYTHON_VERSION environment in $VENV_DIR..."
+    "$UV_BIN" venv -q --python "$PYTHON_VERSION" "$VENV_DIR"
   fi
 
-  info "Installing CV & OCR dependencies (CUDA 12 + cuDNN 9.5 for Pascal+ GPUs, CPU fallback)..."
-  "$UV_BIN" pip install -q --python "$PYTHON_BIN" \
-    "onnxruntime-gpu==1.22.*" \
-    "nvidia-cudnn-cu12==9.5.*" \
-    "nvidia-cublas-cu12==12.6.*" \
-    "nvidia-cuda-runtime-cu12" \
-    "nvidia-cufft-cu12" \
-    "nvidia-curand-cu12" \
-    "nvidia-cuda-nvrtc-cu12" \
-    "numpy" \
-    "opencv-python-headless" \
-    "rapidocr"
+  # requirements.lock pins every package, transitive ones included, to one
+  # version and its sha256 hashes. sync installs exactly that set, removes
+  # anything else, and refuses any file whose hash does not match.
+  info "Installing locked CV & OCR dependencies (CUDA 12 + cuDNN 9.5 for Pascal+ GPUs, CPU fallback)..."
+  "$UV_BIN" pip sync -q --python "$PYTHON_BIN" --require-hashes "$LOCK_FILE"
 
   if [ ! -f "$ICON_DETECT_PATH" ]; then
     info "Downloading OmniParser v2 icon_detect ONNX model..."

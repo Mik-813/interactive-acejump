@@ -15,8 +15,8 @@ Captures the focused window with `grim`, detects interactive UI elements and tex
 
 `./run.sh setup` downloads the following. Nothing is installed system-wide and no `sudo` is needed.
 - [uv](https://github.com/astral-sh/uv) 0.14.0, pinned and checked against its SHA-256
-- Python 3.12 (via uv)
-- From PyPI: `onnxruntime-gpu`, NVIDIA CUDA/cuDNN runtime wheels, `numpy`, `opencv-python-headless`, `rapidocr`
+- Python 3.12.16 (via uv)
+- From PyPI, installed from `requirements.lock`, which pins every package (transitive ones included) to one version and its sha256 hashes: `onnxruntime-gpu`, NVIDIA CUDA/cuDNN runtime wheels, `numpy`, `opencv-python-headless`, `rapidocr`. To change them, edit `requirements.in` and regenerate the lock with the command at the top of `requirements.lock`
 - OmniParser v2 `icon_detect` weights (AGPL-3.0, 81 MB) as a [community ONNX export](https://huggingface.co/iaa2005/OmniParser-v2-icon-detect-ONNX) from Hugging Face, pinned and checked against its SHA-256, and the PP-OCRv5 models (via rapidocr)
 
 ## Install
