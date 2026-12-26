@@ -2,6 +2,7 @@
 import json
 import os
 import socket
+import stat
 import tempfile
 import threading
 import time
@@ -85,13 +86,17 @@ class TestDaemonStreaming(unittest.TestCase):
         daemon = HintsDaemon(self.sock_path, self.tmpdir.name, engine=engine)
         t = threading.Thread(target=daemon.serve, daemon=True)
         t.start()
-        for _ in range(50):
-            if os.path.exists(self.sock_path):
-                break
-            time.sleep(0.02)
-        return daemon, t
+        # The socket file appears before the daemon listens on it, so probe with a connection.
+        for _ in range(100):
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                try:
+                    probe.connect(self.sock_path)
+                    return daemon, t
+                except OSError:
+                    time.sleep(0.02)
+        self.fail("daemon did not start listening")
 
-    def _fake_capture(self, mon):
+    def _fake_capture(self, mon, cancelled=None):
         val = 1 if mon["name"] == "HDMI-A-1" else 2
         img = np.full((1080, 1920, 3), val, dtype=np.uint8)
         return img, build_monitor_capture_info(mon, 1920, 1080), 5.0
@@ -220,6 +225,49 @@ class TestDaemonStreaming(unittest.TestCase):
                 rfile.close()
                 cli.close()
         finally:
+            daemon.shutdown_event.set()
+            thread.join(timeout=2.0)
+
+    def test_replaced_and_closed_scans_leave_no_grim_running(self):
+        bin_dir = os.path.join(self.tmpdir.name, "bin")
+        pid_dir = os.path.join(self.tmpdir.name, "pids")
+        os.makedirs(bin_dir)
+        os.makedirs(pid_dir)
+        grim = os.path.join(bin_dir, "grim")
+        with open(grim, "w") as f:
+            f.write(f'#!/bin/sh\nsleep 60 &\n: >"{pid_dir}/$$"\n: >"{pid_dir}/$!"\nwait\n')
+        os.chmod(grim, os.stat(grim).st_mode | stat.S_IXUSR)
+
+        def started():
+            return [int(p) for p in os.listdir(pid_dir)]
+
+        def alive():
+            return [p for p in started() if os.path.exists(f"/proc/{p}")]
+
+        def wait_for(cond, timeout=3.0):
+            end = time.monotonic() + timeout
+            while time.monotonic() < end and not cond():
+                time.sleep(0.02)
+            return cond()
+
+        mons = [dict(m, phys_w=1920, phys_h=1080) for m in self.mons]
+        daemon, thread = self._start_daemon(FakeEngine())
+        try:
+            with patch("daemon.hintsd.list_monitors", return_value=mons), patch.dict(
+                os.environ, {"PATH": bin_dir + os.pathsep + os.environ["PATH"]}
+            ):
+                cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                cli.connect(self.sock_path)
+                for i in range(5):
+                    cli.sendall(b'{"cmd":"words"}\n' if i % 2 else b'{"cmd":"elements"}\n')
+                    # Two monitors, each a grim plus the helper it spawned
+                    self.assertTrue(wait_for(lambda: len(started()) == 4 * (i + 1)))
+                    self.assertTrue(wait_for(lambda: len(alive()) <= 4), f"scan {i}: {alive()}")
+                cli.close()
+                self.assertTrue(wait_for(lambda: not alive()), f"survivors: {alive()}")
+        finally:
+            for pid in alive():
+                os.kill(pid, 9)
             daemon.shutdown_event.set()
             thread.join(timeout=2.0)
 

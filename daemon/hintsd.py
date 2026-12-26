@@ -311,33 +311,38 @@ class HintsDaemon:
                 pass
 
     def _scan_elements(self, sid, send_json, cancel_evt):
+        def cancelled():
+            return cancel_evt.is_set() or self.shutdown_event.is_set()
+
         pool = None
         try:
             monitors = list_monitors()
             mon_count = len(monitors)
-            pool, futures = start_parallel_captures(monitors)
+            pool, futures = start_parallel_captures(monitors, cancelled)
             emitted = 0
 
             for idx, (mon, fut) in enumerate(futures):
-                if cancel_evt.is_set() or self.shutdown_event.is_set():
+                if cancelled():
                     break
                 t_mon = time.perf_counter()
                 try:
                     img, info, cap_ms = fut.result()
                 except Exception as e:
+                    if cancelled():
+                        break
                     if idx == 0 and mon_count == 1:
                         raise
                     print(f"[hintsd] Capture failed on {mon['name']}: {e}", flush=True)
                     continue
-                if cancel_evt.is_set() or self.shutdown_event.is_set():
+                if cancelled():
                     break
 
                 with self.engine_lock:
-                    if cancel_evt.is_set() or self.shutdown_event.is_set():
+                    if cancelled():
                         break
                     boxes, det_timing = self.engine.detect_elements(img)
 
-                if cancel_evt.is_set() or self.shutdown_event.is_set():
+                if cancelled():
                     break
 
                 labels = make_monitor_labels(len(boxes), idx, mon_count)
@@ -373,43 +378,48 @@ class HintsDaemon:
                     }
                 )
 
-            if emitted == 0 and not cancel_evt.is_set() and not self.shutdown_event.is_set():
+            if emitted == 0 and not cancelled():
                 send_json({"kind": "error", "message": "Failed to capture any monitor"})
         except Exception as e:
-            if not cancel_evt.is_set():
+            if not cancelled():
                 send_json({"kind": "error", "message": str(e)})
         finally:
             if pool is not None:
                 pool.shutdown(wait=False, cancel_futures=True)
 
     def _scan_words(self, ws, send_json, cancel_evt):
+        def cancelled():
+            return cancel_evt.is_set() or ws.closed or self.shutdown_event.is_set()
+
         pool = None
         try:
             monitors = list_monitors()
             mon_count = len(monitors)
-            pool, futures = start_parallel_captures(monitors)
+            pool, futures = start_parallel_captures(monitors, cancelled)
             emitted = 0
 
             for idx, (mon, fut) in enumerate(futures):
-                if cancel_evt.is_set() or ws.closed or self.shutdown_event.is_set():
+                if cancelled():
                     break
                 t_mon = time.perf_counter()
                 try:
                     img, info, cap_ms = fut.result()
                 except Exception as e:
+                    if cancelled():
+                        break
                     if idx == 0 and mon_count == 1:
                         raise
                     print(f"[hintsd] Capture failed on {mon['name']}: {e}", flush=True)
                     continue
-                if cancel_evt.is_set() or ws.closed or self.shutdown_event.is_set():
+                if cancelled():
                     break
 
                 with self.engine_lock:
-                    if cancel_evt.is_set() or ws.closed or self.shutdown_event.is_set():
+                    if cancelled():
                         break
                     lines, words, det_timing = self.engine.detect_words(img)
 
-                if cancel_evt.is_set() or ws.closed or self.shutdown_event.is_set():
+                if cancelled():
                     break
 
                 mon_name = info["monitor"]["name"]
@@ -454,10 +464,10 @@ class HintsDaemon:
                     }
                 )
 
-            if emitted == 0 and not cancel_evt.is_set() and not ws.closed and not self.shutdown_event.is_set():
+            if emitted == 0 and not cancelled():
                 send_json({"kind": "error", "message": "Failed to capture any monitor"})
         except Exception as e:
-            if not cancel_evt.is_set() and not ws.closed:
+            if not cancelled():
                 send_json({"kind": "error", "message": str(e)})
         finally:
             if pool is not None:

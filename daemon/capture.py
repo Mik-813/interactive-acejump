@@ -7,6 +7,10 @@ import time
 import cv2
 import numpy as np
 
+from daemon.proc import run_bounded
+
+CAPTURE_TIMEOUT_S = 5.0
+
 
 def _hyprctl_json(cmd):
     out = subprocess.run(
@@ -156,15 +160,24 @@ def box_to_monitor_coords(box, info):
     }
 
 
-def capture_monitor(mon):
-    """Capture a single output at native physical resolution via `grim -o` (uncompressed PPM)."""
+def _max_ppm_bytes(phys_w, phys_h):
+    """Twice the size of an 8-bit RGB image, which leaves room for scale rounding."""
+    return int(phys_w) * int(phys_h) * 3 * 2 + (1 << 20)
+
+
+def capture_monitor(mon, cancelled=None):
+    """Capture a single output at native physical resolution via `grim -o` (uncompressed PPM).
+
+    `cancelled` is polled during the capture; once true, grim is killed.
+    """
     t0 = time.perf_counter()
-    proc = subprocess.run(
+    out = run_bounded(
         ["grim", "-o", mon["name"], "-t", "ppm", "-"],
-        capture_output=True,
-        check=True,
+        CAPTURE_TIMEOUT_S,
+        _max_ppm_bytes(mon["phys_w"], mon["phys_h"]),
+        cancelled,
     )
-    arr = np.frombuffer(proc.stdout, dtype=np.uint8)
+    arr = np.frombuffer(out, dtype=np.uint8)
     img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
     if img is None:
         raise RuntimeError(f"Failed to decode grim PPM output for {mon['name']}")
@@ -174,16 +187,17 @@ def capture_monitor(mon):
     return img, info, capture_ms
 
 
-def start_parallel_captures(monitors):
+def start_parallel_captures(monitors, cancelled=None):
     """Launch `capture_monitor` for all monitors in parallel.
 
     Returns (executor, [(mon, future), ...]) in the same order as `monitors` so
     the caller can await index 0 (the focused monitor) first while secondary
     captures complete in the background. Caller must shut down the executor.
+    Captures still running once `cancelled` returns true are killed.
     """
     workers = max(1, min(len(monitors), 4))
     pool = ThreadPoolExecutor(max_workers=workers)
-    futures = [(mon, pool.submit(capture_monitor, mon)) for mon in monitors]
+    futures = [(mon, pool.submit(capture_monitor, mon, cancelled)) for mon in monitors]
     return pool, futures
 
 
@@ -254,12 +268,13 @@ def capture_active_window():
     info = get_active_window_info()
     w = info["window"]
     geom = f"{w['x']},{w['y']} {w['w']}x{w['h']}"
-    proc = subprocess.run(
+    scale = info["monitor"]["scale"]
+    out = run_bounded(
         ["grim", "-t", "ppm", "-g", geom, "-"],
-        capture_output=True,
-        check=True,
+        CAPTURE_TIMEOUT_S,
+        _max_ppm_bytes(w["w"] * scale, w["h"] * scale),
     )
-    arr = np.frombuffer(proc.stdout, dtype=np.uint8)
+    arr = np.frombuffer(out, dtype=np.uint8)
     img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
     if img is None:
         raise RuntimeError("Failed to decode grim PPM output")

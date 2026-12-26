@@ -20,11 +20,16 @@ LOCK_FILE="$ROOT_DIR/requirements.lock"
 
 UV_VERSION="0.14.0"
 UV_SHA256="5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9"
+UV_MAX_BYTES=33554432 # 32 MiB; the archive is 17 MB
 
 # ONNX export of icon_detect from microsoft/OmniParser-v2.0, pinned to a revision.
 ICON_DETECT_URL="https://huggingface.co/iaa2005/OmniParser-v2-icon-detect-ONNX/resolve/b2c82d53d9f464e916ac203a6803ae30452413ac/model.onnx"
 ICON_DETECT_SHA256="f0d35b8d80f1c22eafb2977e835e297eeea7f3ee9ec603e75d495051a0b00f5a"
+ICON_DETECT_MAX_BYTES=100663296 # 96 MiB; the model is 81 MB
 ICON_DETECT_PATH="$MODELS_DIR/icon_detect_v2.onnx"
+
+# Seconds one download may take. Raise it on a very slow connection.
+DOWNLOAD_DEADLINE="${MIK_HINTS_DOWNLOAD_DEADLINE:-900}"
 
 export UV_CACHE_DIR="$RUNTIME_DIR/cache"
 export UV_PYTHON_INSTALL_DIR="$RUNTIME_DIR/python"
@@ -51,6 +56,23 @@ is_running() {
   [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
 }
 
+# download URL SHA256 MAX_BYTES DEST: DEST appears only once the checksum matches.
+download() {
+  local url="$1" sha256="$2" max_bytes="$3" dest="$4"
+  local tmp="$dest.tmp"
+  # --max-filesize also aborts mid-transfer when the server announces no size.
+  if ! curl -fsSL --connect-timeout 15 --max-time "$DOWNLOAD_DEADLINE" \
+    --speed-limit 1024 --speed-time 30 --max-filesize "$max_bytes" -o "$tmp" "$url"; then
+    rm -f "$tmp"
+    die "Download failed, timed out or exceeded $max_bytes bytes: $url"
+  fi
+  if ! printf '%s  %s\n' "$sha256" "$tmp" | sha256sum -c --quiet -; then
+    rm -f "$tmp"
+    die "Checksum mismatch; refusing to install $url"
+  fi
+  mv "$tmp" "$dest"
+}
+
 ensure_uv() {
   if [ -x "$UV_BIN" ]; then
     return 0
@@ -58,12 +80,8 @@ ensure_uv() {
   info "Downloading standalone uv $UV_VERSION into $RUNTIME_DIR/bin..."
   mkdir -p "$RUNTIME_DIR/bin"
   local archive="$RUNTIME_DIR/bin/uv.tar.gz"
-  curl -fsSL -o "$archive" \
-    "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-x86_64-unknown-linux-gnu.tar.gz"
-  if ! printf '%s  %s\n' "$UV_SHA256" "$archive" | sha256sum -c --quiet -; then
-    rm -f "$archive"
-    die "uv checksum mismatch; refusing to install"
-  fi
+  download "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-x86_64-unknown-linux-gnu.tar.gz" \
+    "$UV_SHA256" "$UV_MAX_BYTES" "$archive"
   tar -xzf "$archive" -C "$RUNTIME_DIR/bin" --strip-components=1
   rm -f "$archive"
 }
@@ -107,12 +125,7 @@ cmd_setup() {
 
   if [ ! -f "$ICON_DETECT_PATH" ]; then
     info "Downloading OmniParser v2 icon_detect ONNX model..."
-    curl -fsSL -o "$ICON_DETECT_PATH.tmp" "$ICON_DETECT_URL"
-    if ! printf '%s  %s\n' "$ICON_DETECT_SHA256" "$ICON_DETECT_PATH.tmp" | sha256sum -c --quiet -; then
-      rm -f "$ICON_DETECT_PATH.tmp"
-      die "icon_detect checksum mismatch; refusing to install"
-    fi
-    mv "$ICON_DETECT_PATH.tmp" "$ICON_DETECT_PATH"
+    download "$ICON_DETECT_URL" "$ICON_DETECT_SHA256" "$ICON_DETECT_MAX_BYTES" "$ICON_DETECT_PATH"
   fi
   rm -f "$MODELS_DIR/icon_detect.onnx" # superseded by icon_detect_v2.onnx
 
@@ -348,6 +361,7 @@ Commands:
 
 State (venv, models, logs) lives in $MIK_HINTS_HOME, default
 ~/.local/share/mik.widget-hints, outside the plugin folder.
+Each setup download may take 900 seconds; set MIK_HINTS_DOWNLOAD_DEADLINE to change that.
 EOF
 }
 
