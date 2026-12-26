@@ -14,6 +14,8 @@ from daemon.detectors import VisionEngine
 from daemon.labels import make_monitor_labels
 from daemon import vpointer
 
+MAX_PRIORITIZE_RADIUS = 64
+
 
 def _px_to_mon_rect(px_rect, sx, sy):
     x0, y0, x1, y1 = px_rect
@@ -240,6 +242,44 @@ class HintsDaemon:
                 except OSError:
                     pass
 
+        def handle_request(req):
+            cmd = req.get("cmd")
+            if cmd == "ping":
+                send_json({"ok": True, "providers": self.engine.providers_info()})
+            elif cmd == "elements":
+                sid = self._next_session_id()
+                start_scan(self._scan_elements, sid, send_json)
+            elif cmd == "words":
+                sid = self._next_session_id()
+                ws = WordSession(sid, send_json)
+                self._register_word_session(ws)
+                owned_sessions.add(sid)
+                self._start_ocr_worker(ws)
+                start_scan(self._scan_words, ws, send_json)
+            elif cmd == "prioritize":
+                # User picked a word; cancel unstarted secondary monitor scans to free GPU
+                cancel_active_scan()
+                lid = req.get("line_id")
+                radius = max(0, min(MAX_PRIORITIZE_RADIUS, int(req.get("radius", 8))))
+                with self.sessions_lock:
+                    ws = self.sessions.get(req.get("session_id"))
+                if ws is not None and lid is not None:
+                    ws.enqueue_around(lid, radius=radius, mon_name=req.get("monitor"))
+            elif cmd == "recognize":
+                cancel_active_scan()
+                self._cmd_recognize(req, send_json)
+            elif cmd == "click":
+                cancel_active_scan()
+                self._cmd_click(req, send_json)
+            elif cmd == "close_session":
+                cancel_active_scan()
+                sid = req.get("session_id")
+                if sid is not None:
+                    owned_sessions.discard(sid)
+                    self._close_session(sid)
+            else:
+                send_json({"kind": "error", "message": f"Unknown command: {cmd}"})
+
         rfile = conn.makefile("r", encoding="utf-8", errors="replace")
         try:
             for raw in rfile:
@@ -248,56 +288,18 @@ class HintsDaemon:
                     continue
                 try:
                     req = json.loads(raw)
-                except json.JSONDecodeError:
+                except (ValueError, RecursionError):
                     send_json({"kind": "error", "message": "Invalid JSON request"})
                     continue
-
-                cmd = req.get("cmd")
-                if cmd == "ping":
-                    send_json(
-                        {
-                            "ok": True,
-                            "providers": self.engine.providers_info(),
-                        }
-                    )
-                elif cmd == "elements":
-                    sid = self._next_session_id()
-                    start_scan(self._scan_elements, sid, send_json)
-                elif cmd == "words":
-                    sid = self._next_session_id()
-                    ws = WordSession(sid, send_json)
-                    self._register_word_session(ws)
-                    owned_sessions.add(sid)
-                    self._start_ocr_worker(ws)
-                    start_scan(self._scan_words, ws, send_json)
-                elif cmd == "prioritize":
-                    # User picked a word; cancel unstarted secondary monitor scans to free GPU
-                    cancel_active_scan()
-                    sid = req.get("session_id")
-                    lid = req.get("line_id")
-                    mon_name = req.get("monitor")
-                    radius = int(req.get("radius", 8))
-                    with self.sessions_lock:
-                        ws = self.sessions.get(sid)
-                    if ws is not None and lid is not None:
-                        ws.enqueue_around(lid, radius=radius, mon_name=mon_name)
-                elif cmd == "recognize":
-                    cancel_active_scan()
-                    self._cmd_recognize(req, send_json)
-                elif cmd == "click":
-                    cancel_active_scan()
-                    self._cmd_click(req, send_json)
-                elif cmd == "close_session":
-                    cancel_active_scan()
-                    sid = req.get("session_id")
-                    if sid is not None:
-                        owned_sessions.discard(sid)
-                        self._close_session(sid)
-                elif cmd == "quit":
-                    cancel_active_scan()
+                if not isinstance(req, dict):
+                    send_json({"kind": "error", "message": "Request must be a JSON object"})
+                    continue
+                if req.get("cmd") == "quit":
                     break
-                else:
-                    send_json({"kind": "error", "message": f"Unknown command: {cmd}"})
+                try:
+                    handle_request(req)
+                except (TypeError, ValueError, OverflowError) as e:
+                    send_json({"kind": "error", "message": f"Invalid request: {e}"})
         except Exception:
             traceback.print_exc()
         finally:

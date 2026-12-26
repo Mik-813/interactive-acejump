@@ -296,6 +296,38 @@ class TestDaemonStreaming(unittest.TestCase):
             self.addCleanup(p.stop)
         return self._client()
 
+    def test_malformed_requests_get_an_error_and_keep_the_connection(self):
+        send, recv = self._run_daemon(FakeEngine())
+        for bad in (
+            "[1]",
+            "5",
+            "null",
+            "[" * 100000,
+            {"cmd": ["words"]},
+            {"cmd": "prioritize", "radius": "x"},
+            '{"cmd": "prioritize", "radius": Infinity}',
+            {"cmd": "prioritize", "session_id": []},
+            {"cmd": "close_session", "session_id": {}},
+            {"cmd": "recognize", "line_ids": ["a"]},
+            {"cmd": "recognize", "line_ids": None},
+        ):
+            with self.subTest(str(bad)[:60]):
+                send(bad)
+                self.assertEqual(recv()["kind"], "error")
+                send({"cmd": "ping"})
+                self.assertTrue(recv()["ok"])
+
+    def test_huge_prioritize_radius_is_clamped(self):
+        send, recv = self._run_daemon(FakeEngine())
+        send({"cmd": "words"})
+        sid = recv()["session_id"]
+        recv()
+        with patch("daemon.hintsd.WordSession.enqueue_around") as enqueue:
+            send({"cmd": "prioritize", "session_id": sid, "line_id": 0, "radius": 30000000})
+            send({"cmd": "ping"})
+            recv()
+        self.assertLessEqual(enqueue.call_args.kwargs["radius"], 64)
+
     def test_recognition_continues_after_a_failure(self):
         engine = FakeEngine()
         recognize = engine.recognize_lines
