@@ -15,6 +15,7 @@ from daemon.labels import make_monitor_labels
 from daemon import vpointer
 
 MAX_PRIORITIZE_RADIUS = 64
+MAX_REQUEST_BYTES = 256 << 10
 
 
 def _px_to_mon_rect(px_rect, sx, sy):
@@ -280,10 +281,16 @@ class HintsDaemon:
             else:
                 send_json({"kind": "error", "message": f"Unknown command: {cmd}"})
 
-        rfile = conn.makefile("r", encoding="utf-8", errors="replace")
+        rfile = conn.makefile("rb")
         try:
-            for raw in rfile:
-                raw = raw.strip()
+            while True:
+                raw = rfile.readline(MAX_REQUEST_BYTES + 1)
+                if not raw:
+                    break
+                if len(raw) > MAX_REQUEST_BYTES and not raw.endswith(b"\n"):
+                    send_json({"kind": "error", "message": "Request line exceeds size limit"})
+                    break
+                raw = raw.decode("utf-8", errors="replace").strip()
                 if not raw:
                     continue
                 try:
