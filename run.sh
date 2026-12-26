@@ -361,6 +361,7 @@ Commands:
 
 State (venv, models, logs) lives in $MIK_HINTS_HOME, default
 ~/.local/share/mik.widget-hints, outside the plugin folder.
+Each setup download may take 900 seconds; set MIK_HINTS_DOWNLOAD_DEADLINE to change that.
 EOF
 }
 
