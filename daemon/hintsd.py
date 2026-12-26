@@ -14,6 +14,8 @@ from daemon.detectors import VisionEngine
 from daemon.labels import make_monitor_labels
 from daemon import vpointer
 
+MAX_PRIORITIZE_RADIUS = 64
+
 
 def _px_to_mon_rect(px_rect, sx, sy):
     x0, y0, x1, y1 = px_rect
@@ -23,6 +25,16 @@ def _px_to_mon_rect(px_rect, sx, sy):
         round((x1 - x0) * sx, 2),
         round((y1 - y0) * sy, 2),
     ]
+
+
+def _ocr_payload(results):
+    return {
+        str(lid): {
+            "text": data["text"],
+            "words": {str(wid): txt for wid, txt in data["words"].items()},
+        }
+        for lid, data in results.items()
+    }
 
 
 class WordSession:
@@ -164,30 +176,23 @@ class HintsDaemon:
                         if ws.closed:
                             break
                         res = self.engine.recognize_lines(img, lines, words, batch)
-                    if ws.closed:
-                        break
-                    with ws.cond:
-                        mdata = ws.monitors.get(mon_name)
-                        if mdata is not None:
-                            mdata["cache"].update(res)
-                    payload_lines = {
-                        str(lid): {
-                            "text": data["text"],
-                            "words": {str(wid): txt for wid, txt in data["words"].items()},
-                        }
-                        for lid, data in res.items()
-                    }
-                    ws.send_fn(
-                        {
-                            "event": "ocr",
-                            "session_id": ws.session_id,
-                            "monitor": mon_name,
-                            "lines": payload_lines,
-                        }
-                    )
                 except Exception:
                     traceback.print_exc()
+                    res = {}
+                if ws.closed:
                     break
+                with ws.cond:
+                    mdata["cache"].update(res)
+                ws.send_fn(
+                    {
+                        "event": "ocr",
+                        "session_id": ws.session_id,
+                        "monitor": mon_name,
+                        "lines": _ocr_payload(res),
+                        # Not cached, so a later request tries these lines again.
+                        "failed": [lid for lid in batch if lid not in res],
+                    }
+                )
 
         t = threading.Thread(target=worker, daemon=True)
         t.start()
@@ -237,6 +242,44 @@ class HintsDaemon:
                 except OSError:
                     pass
 
+        def handle_request(req):
+            cmd = req.get("cmd")
+            if cmd == "ping":
+                send_json({"ok": True, "providers": self.engine.providers_info()})
+            elif cmd == "elements":
+                sid = self._next_session_id()
+                start_scan(self._scan_elements, sid, send_json)
+            elif cmd == "words":
+                sid = self._next_session_id()
+                ws = WordSession(sid, send_json)
+                self._register_word_session(ws)
+                owned_sessions.add(sid)
+                self._start_ocr_worker(ws)
+                start_scan(self._scan_words, ws, send_json)
+            elif cmd == "prioritize":
+                # User picked a word; cancel unstarted secondary monitor scans to free GPU
+                cancel_active_scan()
+                lid = req.get("line_id")
+                radius = max(0, min(MAX_PRIORITIZE_RADIUS, int(req.get("radius", 8))))
+                with self.sessions_lock:
+                    ws = self.sessions.get(req.get("session_id"))
+                if ws is not None and lid is not None:
+                    ws.enqueue_around(lid, radius=radius, mon_name=req.get("monitor"))
+            elif cmd == "recognize":
+                cancel_active_scan()
+                self._cmd_recognize(req, send_json)
+            elif cmd == "click":
+                cancel_active_scan()
+                self._cmd_click(req, send_json)
+            elif cmd == "close_session":
+                cancel_active_scan()
+                sid = req.get("session_id")
+                if sid is not None:
+                    owned_sessions.discard(sid)
+                    self._close_session(sid)
+            else:
+                send_json({"kind": "error", "message": f"Unknown command: {cmd}"})
+
         rfile = conn.makefile("r", encoding="utf-8", errors="replace")
         try:
             for raw in rfile:
@@ -245,56 +288,18 @@ class HintsDaemon:
                     continue
                 try:
                     req = json.loads(raw)
-                except json.JSONDecodeError:
+                except (ValueError, RecursionError):
                     send_json({"kind": "error", "message": "Invalid JSON request"})
                     continue
-
-                cmd = req.get("cmd")
-                if cmd == "ping":
-                    send_json(
-                        {
-                            "ok": True,
-                            "providers": self.engine.providers_info(),
-                        }
-                    )
-                elif cmd == "elements":
-                    sid = self._next_session_id()
-                    start_scan(self._scan_elements, sid, send_json)
-                elif cmd == "words":
-                    sid = self._next_session_id()
-                    ws = WordSession(sid, send_json)
-                    self._register_word_session(ws)
-                    owned_sessions.add(sid)
-                    self._start_ocr_worker(ws)
-                    start_scan(self._scan_words, ws, send_json)
-                elif cmd == "prioritize":
-                    # User picked a word; cancel unstarted secondary monitor scans to free GPU
-                    cancel_active_scan()
-                    sid = req.get("session_id")
-                    lid = req.get("line_id")
-                    mon_name = req.get("monitor")
-                    radius = int(req.get("radius", 8))
-                    with self.sessions_lock:
-                        ws = self.sessions.get(sid)
-                    if ws is not None and lid is not None:
-                        ws.enqueue_around(lid, radius=radius, mon_name=mon_name)
-                elif cmd == "recognize":
-                    cancel_active_scan()
-                    self._cmd_recognize(req, send_json)
-                elif cmd == "click":
-                    cancel_active_scan()
-                    self._cmd_click(req, send_json)
-                elif cmd == "close_session":
-                    cancel_active_scan()
-                    sid = req.get("session_id")
-                    if sid is not None:
-                        owned_sessions.discard(sid)
-                        self._close_session(sid)
-                elif cmd == "quit":
-                    cancel_active_scan()
+                if not isinstance(req, dict):
+                    send_json({"kind": "error", "message": "Request must be a JSON object"})
+                    continue
+                if req.get("cmd") == "quit":
                     break
-                else:
-                    send_json({"kind": "error", "message": f"Unknown command: {cmd}"})
+                try:
+                    handle_request(req)
+                except (TypeError, ValueError, OverflowError) as e:
+                    send_json({"kind": "error", "message": f"Invalid request: {e}"})
         except Exception:
             traceback.print_exc()
         finally:
@@ -314,164 +319,120 @@ class HintsDaemon:
         def cancelled():
             return cancel_evt.is_set() or self.shutdown_event.is_set()
 
-        pool = None
-        try:
-            monitors = list_monitors()
-            mon_count = len(monitors)
-            pool, futures = start_parallel_captures(monitors, cancelled)
-            emitted = 0
-
-            for idx, (mon, fut) in enumerate(futures):
-                if cancelled():
-                    break
-                t_mon = time.perf_counter()
-                try:
-                    img, info, cap_ms = fut.result()
-                except Exception as e:
-                    if cancelled():
-                        break
-                    if idx == 0 and mon_count == 1:
-                        raise
-                    print(f"[hintsd] Capture failed on {mon['name']}: {e}", flush=True)
-                    continue
-                if cancelled():
-                    break
-
-                with self.engine_lock:
-                    if cancelled():
-                        break
-                    boxes, det_timing = self.engine.detect_elements(img)
-
-                if cancelled():
-                    break
-
-                labels = make_monitor_labels(len(boxes), idx, mon_count)
-                items = []
-                for item_idx, (b, lbl) in enumerate(zip(boxes, labels)):
-                    coords = box_to_monitor_coords(b, info)
-                    items.append(
-                        {
-                            "id": item_idx,
-                            "label": lbl,
-                            "rect": [coords["x"], coords["y"], coords["w"], coords["h"]],
-                            "cx": coords["cx"],
-                            "cy": coords["cy"],
-                        }
-                    )
-
-                total_ms = round((time.perf_counter() - t_mon) * 1000.0, 1)
-                emitted += 1
-                send_json(
+        def build(result, info, idx, mon_count, _img):
+            boxes, det_timing = result
+            labels = make_monitor_labels(len(boxes), idx, mon_count)
+            items = []
+            for item_idx, (b, lbl) in enumerate(zip(boxes, labels)):
+                coords = box_to_monitor_coords(b, info)
+                items.append(
                     {
-                        "kind": "elements",
-                        "session_id": sid,
-                        "monitor": info["monitor"],
-                        "monitor_index": idx,
-                        "monitor_count": mon_count,
-                        "done": idx == mon_count - 1,
-                        "items": items,
-                        "timing_ms": {
-                            "capture_ms": round(cap_ms, 1),
-                            **det_timing,
-                            "total_ms": total_ms,
-                        },
+                        "id": item_idx,
+                        "label": lbl,
+                        "rect": [coords["x"], coords["y"], coords["w"], coords["h"]],
+                        "cx": coords["cx"],
+                        "cy": coords["cy"],
                     }
                 )
+            return {"items": items}, det_timing
 
-            if emitted == 0 and not cancelled():
-                send_json({"kind": "error", "message": "Failed to capture any monitor"})
-        except Exception as e:
-            if not cancelled():
-                send_json({"kind": "error", "message": str(e)})
-        finally:
-            if pool is not None:
-                pool.shutdown(wait=False, cancel_futures=True)
+        self._scan("elements", sid, send_json, cancelled, self.engine.detect_elements, build)
 
     def _scan_words(self, ws, send_json, cancel_evt):
         def cancelled():
             return cancel_evt.is_set() or ws.closed or self.shutdown_event.is_set()
 
+        def build(result, info, idx, mon_count, img):
+            lines, words, det_timing = result
+            ws.add_monitor(info["monitor"]["name"], img, info, lines, words)
+            sx, sy = info["scale_x"], info["scale_y"]
+            labels = make_monitor_labels(len(words), idx, mon_count)
+            out_lines = [
+                {
+                    "id": ln["id"],
+                    "rect": _px_to_mon_rect(ln["px_rect"], sx, sy),
+                    "word_ids": ln["word_ids"],
+                }
+                for ln in lines
+            ]
+            out_words = [
+                {
+                    "id": w["id"],
+                    "line_id": w["line_id"],
+                    "label": lbl,
+                    "rect": _px_to_mon_rect(w["px_rect"], sx, sy),
+                }
+                for w, lbl in zip(words, labels)
+            ]
+            return {"lines": out_lines, "items": out_words}, det_timing
+
+        self._scan("words", ws.session_id, send_json, cancelled, self.engine.detect_words, build)
+
+    def _scan(self, kind, sid, send_json, cancelled, detect, build):
+        """Detect on every monitor, focused first, sending one message per monitor.
+
+        A monitor that fails is skipped. Unless cancelled, the client always gets
+        either a message with `done: true` or an error.
+        """
         pool = None
+        emitted = 0
+        error = "Failed to capture any monitor"
         try:
             monitors = list_monitors()
             mon_count = len(monitors)
             pool, futures = start_parallel_captures(monitors, cancelled)
-            emitted = 0
 
             for idx, (mon, fut) in enumerate(futures):
-                if cancelled():
-                    break
                 t_mon = time.perf_counter()
                 try:
                     img, info, cap_ms = fut.result()
+                    with self.engine_lock:
+                        if cancelled():
+                            return
+                        result = detect(img)
+                    if cancelled():
+                        return
+                    payload, det_timing = build(result, info, idx, mon_count, img)
                 except Exception as e:
                     if cancelled():
-                        break
-                    if idx == 0 and mon_count == 1:
-                        raise
-                    print(f"[hintsd] Capture failed on {mon['name']}: {e}", flush=True)
+                        return
+                    print(f"[hintsd] Scan failed on {mon['name']}: {e}", flush=True)
+                    if mon_count == 1:
+                        error = str(e)
                     continue
-                if cancelled():
-                    break
 
-                with self.engine_lock:
-                    if cancelled():
-                        break
-                    lines, words, det_timing = self.engine.detect_words(img)
-
-                if cancelled():
-                    break
-
-                mon_name = info["monitor"]["name"]
-                ws.add_monitor(mon_name, img, info, lines, words)
-
-                sx, sy = info["scale_x"], info["scale_y"]
-                labels = make_monitor_labels(len(words), idx, mon_count)
-                out_lines = [
-                    {
-                        "id": ln["id"],
-                        "rect": _px_to_mon_rect(ln["px_rect"], sx, sy),
-                        "word_ids": ln["word_ids"],
-                    }
-                    for ln in lines
-                ]
-                out_words = [
-                    {
-                        "id": w["id"],
-                        "line_id": w["line_id"],
-                        "label": lbl,
-                        "rect": _px_to_mon_rect(w["px_rect"], sx, sy),
-                    }
-                    for w, lbl in zip(words, labels)
-                ]
-                total_ms = round((time.perf_counter() - t_mon) * 1000.0, 1)
                 emitted += 1
                 send_json(
                     {
-                        "kind": "words",
-                        "session_id": ws.session_id,
+                        "kind": kind,
+                        "session_id": sid,
                         "monitor": info["monitor"],
                         "monitor_index": idx,
                         "monitor_count": mon_count,
                         "done": idx == mon_count - 1,
-                        "lines": out_lines,
-                        "items": out_words,
+                        **payload,
                         "timing_ms": {
                             "capture_ms": round(cap_ms, 1),
                             **det_timing,
-                            "total_ms": total_ms,
+                            "total_ms": round((time.perf_counter() - t_mon) * 1000.0, 1),
                         },
                     }
                 )
-
-            if emitted == 0 and not cancelled():
-                send_json({"kind": "error", "message": "Failed to capture any monitor"})
+                if idx == mon_count - 1:
+                    return
         except Exception as e:
-            if not cancelled():
-                send_json({"kind": "error", "message": str(e)})
+            error = str(e)
         finally:
             if pool is not None:
                 pool.shutdown(wait=False, cancel_futures=True)
+
+        if cancelled():
+            return
+        if emitted:
+            # The last monitor failed, so no monitor message carried `done: true`.
+            send_json({"event": "scan_done", "session_id": sid, "done": True})
+        else:
+            send_json({"kind": "error", "message": error})
 
     def _cmd_recognize(self, req, send_json):
         sid = req.get("session_id")
@@ -503,31 +464,26 @@ class HintsDaemon:
                 img, lines, words = mdata["img"], mdata["lines"], mdata["words"]
 
         if missing and img is not None:
-            with self.engine_lock:
-                res = self.engine.recognize_lines(img, lines, words, missing)
+            try:
+                with self.engine_lock:
+                    res = self.engine.recognize_lines(img, lines, words, missing)
+            except Exception:
+                # Still answer below: the overlay is waiting for this req_id.
+                traceback.print_exc()
+                res = {}
             with ws.cond:
-                mdata = ws.monitors.get(target)
-                if mdata is not None:
-                    mdata["cache"].update(res)
+                mdata["cache"].update(res)
 
-        payload_lines = {}
         with ws.cond:
-            mdata = ws.monitors.get(target)
             cache = mdata["cache"] if mdata is not None else {}
-            for lid in line_ids:
-                data = cache.get(lid)
-                if data is not None:
-                    payload_lines[str(lid)] = {
-                        "text": data["text"],
-                        "words": {str(wid): txt for wid, txt in data["words"].items()},
-                    }
+            found = {lid: cache[lid] for lid in line_ids if lid in cache}
         send_json(
             {
                 "event": "ocr_sync",
                 "session_id": sid,
                 "monitor": target,
                 "req_id": req_id,
-                "lines": payload_lines,
+                "lines": _ocr_payload(found),
             }
         )
 

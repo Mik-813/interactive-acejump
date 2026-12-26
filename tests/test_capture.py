@@ -1,11 +1,16 @@
 """Unit tests for multi-monitor discovery, ordering, and mixed-scale coordinate mapping."""
+import os
+import tempfile
+import time
 import unittest
+from unittest.mock import patch
 
 from daemon.capture import (
     _normalize_hypr_monitors,
     _normalize_sway_outputs,
     box_to_monitor_coords,
     build_monitor_capture_info,
+    list_monitors,
     order_monitors,
 )
 
@@ -161,6 +166,25 @@ class TestMixedScaleCoordinateMapping(unittest.TestCase):
         self.assertEqual(coords["y"], 20.0)
         self.assertEqual(coords["cx"], -1890.0)
         self.assertEqual(coords["cy"], -160.0)
+
+
+class TestCompositorQueryLimits(unittest.TestCase):
+    def test_hanging_or_flooding_query_is_stopped(self):
+        for tool, env in (
+            ("hyprctl", {"HYPRLAND_INSTANCE_SIGNATURE": "x"}),
+            ("swaymsg", {"HYPRLAND_INSTANCE_SIGNATURE": "", "SWAYSOCK": "x"}),
+        ):
+            for body, error in (("exec sleep 8", TimeoutError), ("exec cat /dev/zero", RuntimeError)):
+                with self.subTest(tool=tool, body=body), tempfile.TemporaryDirectory() as d:
+                    path = os.path.join(d, tool)
+                    with open(path, "w") as f:
+                        f.write(f"#!/bin/sh\n{body}\n")
+                    os.chmod(path, 0o755)
+                    t0 = time.monotonic()
+                    with patch.dict(os.environ, {**env, "PATH": d + os.pathsep + os.environ["PATH"]}):
+                        with self.assertRaises(error):
+                            list_monitors()
+                    self.assertLess(time.monotonic() - t0, 4)
 
 
 if __name__ == "__main__":

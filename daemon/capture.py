@@ -2,7 +2,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
-import subprocess
 import time
 import cv2
 import numpy as np
@@ -10,26 +9,16 @@ import numpy as np
 from daemon.proc import run_bounded
 
 CAPTURE_TIMEOUT_S = 5.0
+QUERY_TIMEOUT_S = 2.0
+QUERY_MAX_BYTES = 4 << 20
 
 
 def _hyprctl_json(cmd):
-    out = subprocess.run(
-        ["hyprctl", cmd, "-j"],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
-    return json.loads(out)
+    return json.loads(run_bounded(["hyprctl", cmd, "-j"], QUERY_TIMEOUT_S, QUERY_MAX_BYTES))
 
 
 def _swaymsg_json(cmd):
-    out = subprocess.run(
-        ["swaymsg", "-t", cmd, "-r"],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
-    return json.loads(out)
+    return json.loads(run_bounded(["swaymsg", "-t", cmd, "-r"], QUERY_TIMEOUT_S, QUERY_MAX_BYTES))
 
 
 def _normalize_hypr_monitors(raw_mons):

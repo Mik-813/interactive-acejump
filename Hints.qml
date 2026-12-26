@@ -50,10 +50,19 @@ Item {
   property string visualMode: "none"
   property string vimCount: ""
   property string vimPending: ""
+  // False while the key that picked the word may still be held down
+  property bool wordSelectKeyPressed: false
   // Cache of recognized line OCR results: { ["<mon>:<line_id>"]: { text, words: { [word_id]: str } } }
   property var ocrCache: ({})
+  // Same keys as ocrCache, for lines whose recognition failed
+  property var ocrFailed: ({})
   property int ocrRevision: 0
   property int recognizeReqSeq: 0
+  // Longest waits for the client's next answer before giving up
+  property int scanTimeoutMs: 20000
+  property int startTimeoutMs: 60000
+  property int clickTimeoutMs: 8000
+  property int copyTimeoutMs: 30000
   property int pendingRecognizeReqId: -1
 
   readonly property bool surfaceShown: phase === "hints" || phase === "wordselect" || phase === "copying"
@@ -78,6 +87,31 @@ Item {
     font.family: root.fontFamily
     font.bold: true
     font.pixelSize: root.mode === "elements" ? 12 : 11
+  }
+
+  function waitForAnswer(ms) {
+    answerTimer.interval = ms
+    answerTimer.restart()
+  }
+
+  function giveUp(msg) {
+    root.notify(msg)
+    root.dismiss()
+  }
+
+  function hasScreen(name) {
+    return Quickshell.screens.some(function(s) { return s.name === name })
+  }
+
+  // Unplugging a monitor can also move the others, so scanned positions no longer hold.
+  function checkScreens() {
+    if (!root.surfaceShown) return
+    for (var name in root.monitorData) {
+      if (!root.hasScreen(name)) {
+        root.giveUp("Monitor " + name + " was disconnected")
+        return
+      }
+    }
   }
 
   function startProc() {
@@ -111,10 +145,12 @@ Item {
     root.vimCount = ""
     root.vimPending = ""
     root.ocrCache = ({})
+    root.ocrFailed = ({})
     root.ocrRevision = 0
     root.pendingRecognizeReqId = -1
     root.pendingCommand = ""
     root.phase = "loading"
+    root.waitForAnswer(root.scanTimeoutMs)
     if (proc.running) {
       root.pendingRestart = true
       proc.write("quit\n")
@@ -133,8 +169,9 @@ Item {
 
   function close() {
     actTimer.stop()
+    answerTimer.stop()
     root.pendingRestart = false
-    if (proc.running && root.phase !== "acting") {
+    if (proc.running) {
       proc.write("quit\n")
     }
     root.phase = "idle"
@@ -252,6 +289,13 @@ Item {
     }
   }
 
+  function markOcrFailed(monName, lineIds) {
+    if (!lineIds || lineIds.length === 0) return
+    for (var i = 0; i < lineIds.length; i++)
+      root.ocrFailed[root.ocrKey(monName, lineIds[i])] = true
+    root.ocrRevision = root.ocrRevision + 1
+  }
+
   function recomputeMatchCount() {
     var prefix = root.typed
     var count = 0
@@ -262,6 +306,8 @@ Item {
   }
 
   function handleLine(line) {
+    // Late output of the client that is being replaced
+    if (root.pendingRestart) return
     var msg
     try { msg = JSON.parse(line) } catch (e) { return }
 
@@ -269,6 +315,7 @@ Item {
     if (msg.event === "ocr") {
       if (msg.session_id === root.sessionId) {
         root.mergeOcrLines(msg.monitor, msg.lines)
+        root.markOcrFailed(msg.monitor, msg.failed)
       }
       return
     }
@@ -296,6 +343,12 @@ Item {
       return
     }
 
+    // The client has to start the daemon first, which loads the models
+    if (msg.event === "starting") {
+      if (root.phase === "loading") root.waitForAnswer(root.startTimeoutMs)
+      return
+    }
+
     // Accept monitor stream messages while loading or already showing hints
     if (root.phase !== "loading" && root.phase !== "hints") return
 
@@ -304,6 +357,12 @@ Item {
         root.notify(msg.message || "Nothing to hint")
         root.dismiss()
       }
+      return
+    }
+
+    // Sent instead of a last monitor message when that monitor failed
+    if (msg.event === "scan_done") {
+      if (msg.session_id === root.sessionId && root.totalItemCount === 0) root.nothingFound()
       return
     }
 
@@ -319,11 +378,13 @@ Item {
     if (msg.monitor_count !== undefined && msg.monitor_count > 0) {
       root.expectedMonitors = msg.monitor_count
     }
-    if (root.focusedMonitorName === "") {
+    // A monitor unplugged during the scan has no surface to show hints or take keys.
+    var present = root.hasScreen(monName)
+    if (present && root.focusedMonitorName === "") {
       root.focusedMonitorName = monName
     }
 
-    var monItems = msg.items || []
+    var monItems = present ? (msg.items || []) : []
     var monLines = msg.lines || []
     var monLabels = []
     var fallback = null
@@ -341,15 +402,17 @@ Item {
     var monBadges = root.layoutBadges(monItems, monLabels, monW, monH)
 
     // Store monitor entry without mutating any already-arrived monitors
-    var mdata = root.monitorData
-    mdata[monName] = {
-      monitor: mon,
-      items: monItems,
-      lines: monLines,
-      labels: monLabels,
-      badgeRects: monBadges
+    if (present) {
+      var mdata = root.monitorData
+      mdata[monName] = {
+        monitor: mon,
+        items: monItems,
+        lines: monLines,
+        labels: monLabels,
+        badgeRects: monBadges
+      }
+      root.monitorData = mdata
     }
-    root.monitorData = mdata
 
     var lidx = root.labelIndex
     var all = root.allLabels
@@ -365,16 +428,23 @@ Item {
     root.recomputeMatchCount()
     root.dataRevision = root.dataRevision + 1
 
-    if (msg.done && root.totalItemCount === 0) {
-      root.notify(root.mode === "words" ? "No words found on screen" : "No elements found on screen")
-      root.dismiss()
+    if (root.totalItemCount > 0) {
+      answerTimer.stop()
+    } else if (msg.done) {
+      root.nothingFound()
       return
+    } else {
+      root.waitForAnswer(root.scanTimeoutMs)
     }
 
     // Show hints as soon as the first (focused) monitor finishes scanning
-    if (root.phase === "loading") {
+    if (root.phase === "loading" && present) {
       root.phase = "hints"
     }
+  }
+
+  function nothingFound() {
+    root.giveUp(root.mode === "words" ? "No words found on screen" : "No elements found on screen")
   }
 
   function typeKey(ch, shifted) {
@@ -423,6 +493,7 @@ Item {
       root.visualMode = "none"
       root.vimCount = ""
       root.vimPending = ""
+      root.wordSelectKeyPressed = false
       root.phase = "wordselect"
       root.prioritizeLine(monName, item.line_id, 10)
       return
@@ -437,6 +508,7 @@ Item {
     }) + "\n"
     root.phase = "acting"
     actTimer.restart()
+    root.waitForAnswer(root.clickTimeoutMs)
   }
 
   // ------------------------------------------------ word-select helpers --
@@ -745,6 +817,17 @@ Item {
     return outLines.join("\n")
   }
 
+  function previewLine() {
+    var s = root.buildSelectedText().replace(/\s+/g, " ").trim()
+    if (s.length > 0) return s
+    if (root.phase === "copying") return "Recognizing..."
+    var unread = root.selectedLineIds().some(function(lid) {
+      var key = root.ocrKey(root.activeMonitorName, lid)
+      return !root.ocrCache[key] && !root.ocrFailed[key]
+    })
+    return unread ? "Reading..." : "No text recognized"
+  }
+
   function requestCopySelection() {
     var lids = root.selectedLineIds()
     var missing = []
@@ -756,6 +839,7 @@ Item {
       return
     }
     root.phase = "copying"
+    root.waitForAnswer(root.copyTimeoutMs)
     root.recognizeReqSeq = root.recognizeReqSeq + 1
     root.pendingRecognizeReqId = root.recognizeReqSeq
     root.sendJson({
@@ -791,8 +875,7 @@ Item {
         root.startProc()
         return
       }
-      if (root.phase === "loading" || root.phase === "acting" || root.phase === "copying")
-        root.dismiss()
+      if (root.phase !== "idle") root.giveUp("Lost connection to the hints daemon")
     }
   }
 
@@ -803,6 +886,16 @@ Item {
       if (proc.running) proc.write(root.pendingCommand)
       else root.dismiss()
     }
+  }
+
+  Timer {
+    id: answerTimer
+    onTriggered: root.giveUp("The hints daemon did not answer")
+  }
+
+  Connections {
+    target: Quickshell
+    function onScreensChanged() { root.checkScreens() }
   }
 
   Variants {
@@ -857,6 +950,9 @@ Item {
         Keys.onPressed: event => {
           event.accepted = true
           if (root.phase === "wordselect") {
+            // Holding a motion key is useful, holding Esc would close everything.
+            if (event.isAutoRepeat && (!root.wordSelectKeyPressed || event.key === Qt.Key_Escape)) return
+            root.wordSelectKeyPressed = true
             root.handleWordSelectKey(event)
             return
           }
@@ -866,11 +962,12 @@ Item {
             if (root.typed.length > 0) {
               root.typed = root.typed.slice(0, -1)
               root.recomputeMatchCount()
-            } else {
+            } else if (!event.isAutoRepeat) {
               root.dismiss()
             }
             return
           }
+          if (event.isAutoRepeat) return
           var ch = (event.text || "").toLowerCase()
           if (ch.length === 1 && root.alphabet.indexOf(ch) >= 0)
             root.typeKey(ch, (event.modifiers & Qt.ShiftModifier) !== 0)
@@ -968,8 +1065,7 @@ Item {
             maximumLineCount: 1
             text: {
               root.ocrRevision; root.anchorIdx; root.cursorIdx; root.visualMode
-              var s = root.buildSelectedText().replace(/\s+/g, " ").trim()
-              return s.length > 0 ? s : (root.phase === "copying" ? "Recognizing..." : "Reading...")
+              return root.previewLine()
             }
             color: root.panelText
             font.family: root.fontFamily

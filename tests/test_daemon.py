@@ -271,6 +271,130 @@ class TestDaemonStreaming(unittest.TestCase):
             daemon.shutdown_event.set()
             thread.join(timeout=2.0)
 
+    def _client(self):
+        cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        cli.settimeout(3.0)
+        cli.connect(self.sock_path)
+        rfile = cli.makefile("r", encoding="utf-8")
+        self.addCleanup(cli.close)
+        self.addCleanup(rfile.close)
+
+        def send(obj):
+            cli.sendall((obj if isinstance(obj, str) else json.dumps(obj)).encode() + b"\n")
+
+        return send, lambda: json.loads(rfile.readline())
+
+    def _run_daemon(self, engine, capture=None):
+        daemon, thread = self._start_daemon(engine)
+        self.addCleanup(thread.join, 2.0)
+        self.addCleanup(daemon.shutdown_event.set)
+        for p in (
+            patch("daemon.hintsd.list_monitors", return_value=self.mons),
+            patch("daemon.capture.capture_monitor", side_effect=capture or self._fake_capture),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+        return self._client()
+
+    def test_malformed_requests_get_an_error_and_keep_the_connection(self):
+        send, recv = self._run_daemon(FakeEngine())
+        for bad in (
+            "[1]",
+            "5",
+            "null",
+            "[" * 100000,
+            {"cmd": ["words"]},
+            {"cmd": "prioritize", "radius": "x"},
+            '{"cmd": "prioritize", "radius": Infinity}',
+            {"cmd": "prioritize", "session_id": []},
+            {"cmd": "close_session", "session_id": {}},
+            {"cmd": "recognize", "line_ids": ["a"]},
+            {"cmd": "recognize", "line_ids": None},
+        ):
+            with self.subTest(str(bad)[:60]):
+                send(bad)
+                self.assertEqual(recv()["kind"], "error")
+                send({"cmd": "ping"})
+                self.assertTrue(recv()["ok"])
+
+    def test_huge_prioritize_radius_is_clamped(self):
+        send, recv = self._run_daemon(FakeEngine())
+        send({"cmd": "words"})
+        sid = recv()["session_id"]
+        recv()
+        with patch("daemon.hintsd.WordSession.enqueue_around") as enqueue:
+            send({"cmd": "prioritize", "session_id": sid, "line_id": 0, "radius": 30000000})
+            send({"cmd": "ping"})
+            recv()
+        self.assertLessEqual(enqueue.call_args.kwargs["radius"], 64)
+
+    def test_scan_finishes_when_the_last_monitor_fails(self):
+        def last_capture_fails(mon, cancelled=None):
+            if mon["name"] == "DP-1":
+                raise RuntimeError("output is gone")
+            return self._fake_capture(mon)
+
+        send, recv = self._run_daemon(FakeEngine(), last_capture_fails)
+        for mode in ("elements", "words"):
+            with self.subTest(mode):
+                send({"cmd": mode})
+                first = recv()
+                self.assertFalse(first["done"])
+                self.assertEqual(
+                    recv(), {"event": "scan_done", "session_id": first["session_id"], "done": True}
+                )
+
+    def test_detection_failure_on_one_monitor_does_not_stop_the_others(self):
+        engine = FakeEngine()
+        detect = engine.detect_words
+        calls = []
+
+        def first_fails(img):
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("out of memory")
+            return detect(img)
+
+        engine.detect_words = first_fails
+        send, recv = self._run_daemon(engine)
+        send({"cmd": "words"})
+        msg = recv()
+        self.assertEqual(msg["monitor"]["name"], "DP-1")
+        self.assertTrue(msg["done"])
+
+    def test_recognition_continues_after_a_failure(self):
+        engine = FakeEngine()
+        recognize = engine.recognize_lines
+        fail = threading.Event()
+
+        def flaky(*args):
+            if fail.is_set():
+                fail.clear()
+                raise RuntimeError("inference failed")
+            return recognize(*args)
+
+        engine.recognize_lines = flaky
+        send, recv = self._run_daemon(engine)
+        send({"cmd": "words"})
+        sid = recv()["session_id"]
+        recv()
+
+        prioritize = {"cmd": "prioritize", "session_id": sid, "monitor": "DP-1", "line_id": 0}
+        fail.set()
+        send(prioritize)
+        msg = recv()
+        self.assertEqual((msg["lines"], msg["failed"]), ({}, [0]))
+        send(prioritize)
+        self.assertEqual(recv()["lines"]["0"]["text"], "DP hello")
+
+        copy = {"cmd": "recognize", "session_id": sid, "monitor": "HDMI-A-1", "line_ids": [0], "req_id": 3}
+        fail.set()
+        send(copy)
+        msg = recv()
+        self.assertEqual((msg["event"], msg["req_id"], msg["lines"]), ("ocr_sync", 3, {}))
+        send(copy)
+        self.assertEqual(recv()["lines"]["0"]["text"], "HDMI hello")
+
 
 if __name__ == "__main__":
     unittest.main()

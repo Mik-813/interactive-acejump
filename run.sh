@@ -12,6 +12,7 @@ MODELS_DIR="$RUNTIME_DIR/models"
 LOG_FILE="$RUNTIME_DIR/hintsd.log"
 PID_FILE="${XDG_RUNTIME_DIR:-/tmp}/mik-widget-hints.pid"
 SOCK_PATH="${XDG_RUNTIME_DIR:-/tmp}/mik-widget-hints.sock"
+CONTROL_LOCK="${XDG_RUNTIME_DIR:-/tmp}/mik-widget-hints.lock"
 SERVICE_NAME="mik-widget-hints.service"
 SERVICE_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$SERVICE_NAME"
 
@@ -30,6 +31,10 @@ ICON_DETECT_PATH="$MODELS_DIR/icon_detect_v2.onnx"
 
 # Seconds one download may take. Raise it on a very slow connection.
 DOWNLOAD_DEADLINE="${MIK_HINTS_DOWNLOAD_DEADLINE:-900}"
+# Seconds each install step (Python, packages, OCR models) may take.
+SETUP_DEADLINE="${MIK_HINTS_SETUP_DEADLINE:-3600}"
+PACKAGE_FILE_MAX_BYTES=1073741824  # 1 GiB; the largest installed file is 491 MB
+OCR_MODEL_FILE_MAX_BYTES=268435456 # 256 MiB
 
 export UV_CACHE_DIR="$RUNTIME_DIR/cache"
 export UV_PYTHON_INSTALL_DIR="$RUNTIME_DIR/python"
@@ -45,6 +50,22 @@ service_installed() {
   [ -f "$SERVICE_FILE" ]
 }
 
+# A recycled PID can belong to any process, so match hintsd's own arguments too.
+is_daemon() {
+  local args
+  [[ "$1" =~ ^[0-9]+$ ]] || return 1
+  args="$(tr '\0' '\n' 2>/dev/null <"/proc/$1/cmdline")" || return 1
+  grep -qxF -- "daemon.hintsd" <<<"$args" && grep -qxF -- "$SOCK_PATH" <<<"$args"
+}
+
+# Run start and stop one at a time; concurrent starts would each launch a daemon.
+with_control_lock() {
+  (
+    flock -w 60 9 || die "Another run.sh start or stop is still in progress"
+    "$@"
+  ) 9>"$CONTROL_LOCK"
+}
+
 is_running() {
   if service_installed; then
     systemctl --user is-active --quiet "$SERVICE_NAME"
@@ -53,7 +74,24 @@ is_running() {
   [ -f "$PID_FILE" ] || return 1
   local pid
   pid="$(cat "$PID_FILE" 2>/dev/null || true)"
-  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+  is_daemon "$pid"
+}
+
+# run_limited WHAT MAX_FILE_BYTES CMD...: bound the run time and the size of each file written.
+run_limited() {
+  local what="$1" max_kib="$(($2 / 1024))" status=0
+  shift 2
+  (
+    # Fails only when a stricter hard limit is already in place.
+    ulimit -f "$max_kib" 2>/dev/null || true
+    # --foreground keeps Ctrl+C working.
+    exec timeout --foreground --kill-after=10 "$SETUP_DEADLINE" "$@"
+  ) || status=$?
+  case "$status" in
+    0) ;;
+    124|137) die "$what did not finish within $SETUP_DEADLINE seconds" ;;
+    *) die "$what failed (status $status)" ;;
+  esac
 }
 
 # download URL SHA256 MAX_BYTES DEST: DEST appears only once the checksum matches.
@@ -114,14 +152,16 @@ cmd_setup() {
   fi
   if [ ! -x "$PYTHON_BIN" ]; then
     info "Creating isolated Python $PYTHON_VERSION environment in $VENV_DIR..."
-    "$UV_BIN" venv -q --python "$PYTHON_VERSION" "$VENV_DIR"
+    run_limited "Creating the Python environment" "$PACKAGE_FILE_MAX_BYTES" \
+      "$UV_BIN" venv -q --python "$PYTHON_VERSION" "$VENV_DIR"
   fi
 
   # requirements.lock pins every package, transitive ones included, to one
   # version and its sha256 hashes. sync installs exactly that set, removes
   # anything else, and refuses any file whose hash does not match.
   info "Installing locked CV & OCR dependencies (CUDA 12 + cuDNN 9.5 for Pascal+ GPUs, CPU fallback)..."
-  "$UV_BIN" pip sync -q --python "$PYTHON_BIN" --require-hashes "$LOCK_FILE"
+  run_limited "Installing dependencies" "$PACKAGE_FILE_MAX_BYTES" \
+    "$UV_BIN" pip sync -q --python "$PYTHON_BIN" --require-hashes "$LOCK_FILE"
 
   if [ ! -f "$ICON_DETECT_PATH" ]; then
     info "Downloading OmniParser v2 icon_detect ONNX model..."
@@ -130,7 +170,7 @@ cmd_setup() {
   rm -f "$MODELS_DIR/icon_detect.onnx" # superseded by icon_detect_v2.onnx
 
   info "Pre-fetching RapidOCR PP-OCRv5 mobile det & rec models..."
-  "$PYTHON_BIN" -c "
+  run_limited "Fetching the RapidOCR models" "$OCR_MODEL_FILE_MAX_BYTES" "$PYTHON_BIN" -c "
 import os
 os.environ['XDG_CACHE_HOME'] = '$RUNTIME_DIR/xdg-cache'
 import onnxruntime as ort
@@ -158,6 +198,10 @@ print('Rec providers:', ocr.text_rec.session.session.get_providers())
 }
 
 cmd_start() {
+  with_control_lock start_daemon
+}
+
+start_daemon() {
   if [ ! -x "$PYTHON_BIN" ] || [ ! -f "$ICON_DETECT_PATH" ]; then
     die "Environment not set up yet. Run: ./run.sh setup"
   fi
@@ -183,7 +227,7 @@ cmd_start() {
   rm -f "$SOCK_PATH"
   info "Starting hintsd daemon..."
   PYTHONDONTWRITEBYTECODE=1 nohup "$PYTHON_BIN" -u -m daemon.hintsd --socket "$SOCK_PATH" --models-dir "$MODELS_DIR" \
-    >>"$LOG_FILE" 2>&1 </dev/null &
+    >>"$LOG_FILE" 2>&1 </dev/null 9>&- &
   local pid=$!
   echo "$pid" >"$PID_FILE"
 
@@ -204,6 +248,10 @@ cmd_start() {
 }
 
 cmd_stop() {
+  with_control_lock stop_daemon
+}
+
+stop_daemon() {
   if service_installed; then
     info "Stopping $SERVICE_NAME..."
     systemctl --user stop "$SERVICE_NAME" || true
@@ -213,10 +261,10 @@ cmd_stop() {
     info "Stopping hintsd (pid $pid)..."
     kill "$pid" 2>/dev/null || true
     for _ in $(seq 1 30); do
-      kill -0 "$pid" 2>/dev/null || break
+      is_daemon "$pid" || break
       sleep 0.1
     done
-    if kill -0 "$pid" 2>/dev/null; then
+    if is_daemon "$pid"; then
       kill -9 "$pid" 2>/dev/null || true
     fi
   else
@@ -362,6 +410,7 @@ Commands:
 State (venv, models, logs) lives in $MIK_HINTS_HOME, default
 ~/.local/share/mik.widget-hints, outside the plugin folder.
 Each setup download may take 900 seconds; set MIK_HINTS_DOWNLOAD_DEADLINE to change that.
+Each install step may take 3600 seconds; set MIK_HINTS_SETUP_DEADLINE to change that.
 EOF
 }
 
