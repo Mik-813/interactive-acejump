@@ -12,7 +12,7 @@ from unittest.mock import patch
 import numpy as np
 
 from daemon.capture import build_monitor_capture_info
-from daemon.hintsd import HintsDaemon
+from daemon.hintsd import HintsDaemon, MAX_REQUEST_BYTES
 
 
 class FakeEngine:
@@ -316,6 +316,27 @@ class TestDaemonStreaming(unittest.TestCase):
                 self.assertEqual(recv()["kind"], "error")
                 send({"cmd": "ping"})
                 self.assertTrue(recv()["ok"])
+
+    def test_oversized_request_closes_only_its_client_connection(self):
+        daemon, thread = self._start_daemon(FakeEngine())
+        self.addCleanup(thread.join, 2.0)
+        self.addCleanup(daemon.shutdown_event.set)
+        bad = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(bad.close)
+        bad.settimeout(3.0)
+        bad.connect(self.sock_path)
+        reader = bad.makefile("rb")
+        self.addCleanup(reader.close)
+
+        bad.sendall(b"x" * (MAX_REQUEST_BYTES + 1))
+        error = json.loads(reader.readline())
+        self.assertEqual(error["kind"], "error")
+        self.assertIn("size limit", error["message"])
+        self.assertEqual(reader.readline(), b"")
+
+        send, recv = self._client()
+        send({"cmd": "ping"})
+        self.assertTrue(recv()["ok"])
 
     def test_huge_prioritize_radius_is_clamped(self):
         send, recv = self._run_daemon(FakeEngine())
