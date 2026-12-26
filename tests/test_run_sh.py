@@ -68,11 +68,12 @@ class TestSetupDownloads(unittest.TestCase):
         self.srv.server_close()
         self.tmp.cleanup()
 
-    def setup_cmd(self, deadline="60"):
+    def setup_cmd(self, deadline="60", setup_deadline="60"):
         env = dict(
             os.environ,
             MIK_HINTS_HOME=self.home,
             MIK_HINTS_DOWNLOAD_DEADLINE=deadline,
+            MIK_HINTS_SETUP_DEADLINE=setup_deadline,
             XDG_RUNTIME_DIR=self.tmp.name,
             XDG_CONFIG_HOME=os.path.join(self.tmp.name, "config"),
             PATH=os.path.join(self.tmp.name, "bin") + os.pathsep + os.environ["PATH"],
@@ -111,6 +112,36 @@ class TestSetupDownloads(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("timed out", res.stderr)
         self.assert_no_files("models")
+
+    def test_stalled_dependency_install_hits_the_deadline(self):
+        self.install_fake_uv_and_python()
+        write_script(os.path.join(self.home, "bin", "uv"), "#!/bin/sh\nexec sleep 15\n")
+        start = time.monotonic()
+        res = self.setup_cmd(setup_deadline="1")
+        self.assertLess(time.monotonic() - start, 8)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("did not finish within 1 seconds", res.stderr)
+
+    def test_stalled_ocr_model_fetch_hits_the_deadline(self):
+        self.install_fake_uv_and_python()
+        write_script(
+            os.path.join(self.home, "venv", "bin", "python"),
+            '#!/bin/sh\ncase "$2" in *RapidOCR*) exec sleep 15 ;; esac\necho 3.12.16\n',
+        )
+        write_script(os.path.join(self.home, "models", "icon_detect_v2.onnx"), "")
+        res = self.setup_cmd(setup_deadline="1")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("RapidOCR models did not finish", res.stderr)
+
+    def test_oversized_dependency_file_is_refused(self):
+        self.install_fake_uv_and_python()
+        big = os.path.join(self.home, "big")
+        # A sparse file: over the limit without using disk space.
+        write_script(os.path.join(self.home, "bin", "uv"), f"#!/bin/sh\nexec truncate -s 2G {big}\n")
+        res = self.setup_cmd()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("Installing dependencies failed", res.stderr)
+        self.assertEqual(os.path.getsize(big), 0)
 
 
 FAKE_DAEMON = """import os, socket, sys, time

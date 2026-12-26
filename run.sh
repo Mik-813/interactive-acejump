@@ -31,6 +31,10 @@ ICON_DETECT_PATH="$MODELS_DIR/icon_detect_v2.onnx"
 
 # Seconds one download may take. Raise it on a very slow connection.
 DOWNLOAD_DEADLINE="${MIK_HINTS_DOWNLOAD_DEADLINE:-900}"
+# Seconds each install step (Python, packages, OCR models) may take.
+SETUP_DEADLINE="${MIK_HINTS_SETUP_DEADLINE:-3600}"
+PACKAGE_FILE_MAX_BYTES=1073741824  # 1 GiB; the largest installed file is 491 MB
+OCR_MODEL_FILE_MAX_BYTES=268435456 # 256 MiB
 
 export UV_CACHE_DIR="$RUNTIME_DIR/cache"
 export UV_PYTHON_INSTALL_DIR="$RUNTIME_DIR/python"
@@ -71,6 +75,23 @@ is_running() {
   local pid
   pid="$(cat "$PID_FILE" 2>/dev/null || true)"
   is_daemon "$pid"
+}
+
+# run_limited WHAT MAX_FILE_BYTES CMD...: bound the run time and the size of each file written.
+run_limited() {
+  local what="$1" max_kib="$(($2 / 1024))" status=0
+  shift 2
+  (
+    # Fails only when a stricter hard limit is already in place.
+    ulimit -f "$max_kib" 2>/dev/null || true
+    # --foreground keeps Ctrl+C working.
+    exec timeout --foreground --kill-after=10 "$SETUP_DEADLINE" "$@"
+  ) || status=$?
+  case "$status" in
+    0) ;;
+    124|137) die "$what did not finish within $SETUP_DEADLINE seconds" ;;
+    *) die "$what failed (status $status)" ;;
+  esac
 }
 
 # download URL SHA256 MAX_BYTES DEST: DEST appears only once the checksum matches.
@@ -131,14 +152,16 @@ cmd_setup() {
   fi
   if [ ! -x "$PYTHON_BIN" ]; then
     info "Creating isolated Python $PYTHON_VERSION environment in $VENV_DIR..."
-    "$UV_BIN" venv -q --python "$PYTHON_VERSION" "$VENV_DIR"
+    run_limited "Creating the Python environment" "$PACKAGE_FILE_MAX_BYTES" \
+      "$UV_BIN" venv -q --python "$PYTHON_VERSION" "$VENV_DIR"
   fi
 
   # requirements.lock pins every package, transitive ones included, to one
   # version and its sha256 hashes. sync installs exactly that set, removes
   # anything else, and refuses any file whose hash does not match.
   info "Installing locked CV & OCR dependencies (CUDA 12 + cuDNN 9.5 for Pascal+ GPUs, CPU fallback)..."
-  "$UV_BIN" pip sync -q --python "$PYTHON_BIN" --require-hashes "$LOCK_FILE"
+  run_limited "Installing dependencies" "$PACKAGE_FILE_MAX_BYTES" \
+    "$UV_BIN" pip sync -q --python "$PYTHON_BIN" --require-hashes "$LOCK_FILE"
 
   if [ ! -f "$ICON_DETECT_PATH" ]; then
     info "Downloading OmniParser v2 icon_detect ONNX model..."
@@ -147,7 +170,7 @@ cmd_setup() {
   rm -f "$MODELS_DIR/icon_detect.onnx" # superseded by icon_detect_v2.onnx
 
   info "Pre-fetching RapidOCR PP-OCRv5 mobile det & rec models..."
-  "$PYTHON_BIN" -c "
+  run_limited "Fetching the RapidOCR models" "$OCR_MODEL_FILE_MAX_BYTES" "$PYTHON_BIN" -c "
 import os
 os.environ['XDG_CACHE_HOME'] = '$RUNTIME_DIR/xdg-cache'
 import onnxruntime as ort
@@ -387,6 +410,7 @@ Commands:
 State (venv, models, logs) lives in $MIK_HINTS_HOME, default
 ~/.local/share/mik.widget-hints, outside the plugin folder.
 Each setup download may take 900 seconds; set MIK_HINTS_DOWNLOAD_DEADLINE to change that.
+Each install step may take 3600 seconds; set MIK_HINTS_SETUP_DEADLINE to change that.
 EOF
 }
 
