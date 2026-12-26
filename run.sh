@@ -12,6 +12,7 @@ MODELS_DIR="$RUNTIME_DIR/models"
 LOG_FILE="$RUNTIME_DIR/hintsd.log"
 PID_FILE="${XDG_RUNTIME_DIR:-/tmp}/mik-widget-hints.pid"
 SOCK_PATH="${XDG_RUNTIME_DIR:-/tmp}/mik-widget-hints.sock"
+CONTROL_LOCK="${XDG_RUNTIME_DIR:-/tmp}/mik-widget-hints.lock"
 SERVICE_NAME="mik-widget-hints.service"
 SERVICE_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$SERVICE_NAME"
 
@@ -51,6 +52,14 @@ is_daemon() {
   [[ "$1" =~ ^[0-9]+$ ]] || return 1
   args="$(tr '\0' '\n' 2>/dev/null <"/proc/$1/cmdline")" || return 1
   grep -qxF -- "daemon.hintsd" <<<"$args" && grep -qxF -- "$SOCK_PATH" <<<"$args"
+}
+
+# Run start and stop one at a time; concurrent starts would each launch a daemon.
+with_control_lock() {
+  (
+    flock -w 60 9 || die "Another run.sh start or stop is still in progress"
+    "$@"
+  ) 9>"$CONTROL_LOCK"
 }
 
 is_running() {
@@ -166,6 +175,10 @@ print('Rec providers:', ocr.text_rec.session.session.get_providers())
 }
 
 cmd_start() {
+  with_control_lock start_daemon
+}
+
+start_daemon() {
   if [ ! -x "$PYTHON_BIN" ] || [ ! -f "$ICON_DETECT_PATH" ]; then
     die "Environment not set up yet. Run: ./run.sh setup"
   fi
@@ -191,7 +204,7 @@ cmd_start() {
   rm -f "$SOCK_PATH"
   info "Starting hintsd daemon..."
   PYTHONDONTWRITEBYTECODE=1 nohup "$PYTHON_BIN" -u -m daemon.hintsd --socket "$SOCK_PATH" --models-dir "$MODELS_DIR" \
-    >>"$LOG_FILE" 2>&1 </dev/null &
+    >>"$LOG_FILE" 2>&1 </dev/null 9>&- &
   local pid=$!
   echo "$pid" >"$PID_FILE"
 
@@ -212,6 +225,10 @@ cmd_start() {
 }
 
 cmd_stop() {
+  with_control_lock stop_daemon
+}
+
+stop_daemon() {
   if service_installed; then
     info "Stopping $SERVICE_NAME..."
     systemctl --user stop "$SERVICE_NAME" || true

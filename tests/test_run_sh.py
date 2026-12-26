@@ -166,6 +166,14 @@ class TestDaemonControl(unittest.TestCase):
             stderr=subprocess.DEVNULL,
         )
 
+    def test_concurrent_starts_launch_one_daemon(self):
+        procs = [self.popen("start") for _ in range(4)]
+        self.assertEqual([p.wait(timeout=20) for p in procs], [0] * 4)
+        self.assertEqual(len(self.started()), 1)
+        # The daemon must not hold the lock, or stop would block here.
+        self.assertEqual(self.popen("stop").wait(timeout=10), 0)
+        self.assertFalse(os.path.exists(f"/proc/{self.started()[0]}"))
+
     def test_stale_pid_file_does_not_hit_another_process(self):
         other = subprocess.Popen(["sleep", "30"])
         try:
