@@ -271,6 +271,64 @@ class TestDaemonStreaming(unittest.TestCase):
             daemon.shutdown_event.set()
             thread.join(timeout=2.0)
 
+    def _client(self):
+        cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        cli.settimeout(3.0)
+        cli.connect(self.sock_path)
+        rfile = cli.makefile("r", encoding="utf-8")
+        self.addCleanup(cli.close)
+        self.addCleanup(rfile.close)
+
+        def send(obj):
+            cli.sendall((obj if isinstance(obj, str) else json.dumps(obj)).encode() + b"\n")
+
+        return send, lambda: json.loads(rfile.readline())
+
+    def _run_daemon(self, engine, capture=None):
+        daemon, thread = self._start_daemon(engine)
+        self.addCleanup(thread.join, 2.0)
+        self.addCleanup(daemon.shutdown_event.set)
+        for p in (
+            patch("daemon.hintsd.list_monitors", return_value=self.mons),
+            patch("daemon.capture.capture_monitor", side_effect=capture or self._fake_capture),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+        return self._client()
+
+    def test_recognition_continues_after_a_failure(self):
+        engine = FakeEngine()
+        recognize = engine.recognize_lines
+        fail = threading.Event()
+
+        def flaky(*args):
+            if fail.is_set():
+                fail.clear()
+                raise RuntimeError("inference failed")
+            return recognize(*args)
+
+        engine.recognize_lines = flaky
+        send, recv = self._run_daemon(engine)
+        send({"cmd": "words"})
+        sid = recv()["session_id"]
+        recv()
+
+        prioritize = {"cmd": "prioritize", "session_id": sid, "monitor": "DP-1", "line_id": 0}
+        fail.set()
+        send(prioritize)
+        msg = recv()
+        self.assertEqual((msg["lines"], msg["failed"]), ({}, [0]))
+        send(prioritize)
+        self.assertEqual(recv()["lines"]["0"]["text"], "DP hello")
+
+        copy = {"cmd": "recognize", "session_id": sid, "monitor": "HDMI-A-1", "line_ids": [0], "req_id": 3}
+        fail.set()
+        send(copy)
+        msg = recv()
+        self.assertEqual((msg["event"], msg["req_id"], msg["lines"]), ("ocr_sync", 3, {}))
+        send(copy)
+        self.assertEqual(recv()["lines"]["0"]["text"], "HDMI hello")
+
 
 if __name__ == "__main__":
     unittest.main()

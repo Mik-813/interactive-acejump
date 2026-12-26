@@ -25,6 +25,16 @@ def _px_to_mon_rect(px_rect, sx, sy):
     ]
 
 
+def _ocr_payload(results):
+    return {
+        str(lid): {
+            "text": data["text"],
+            "words": {str(wid): txt for wid, txt in data["words"].items()},
+        }
+        for lid, data in results.items()
+    }
+
+
 class WordSession:
     """Holds per-monitor images, word/line layouts, and lazy OCR queues for one summon."""
 
@@ -164,30 +174,23 @@ class HintsDaemon:
                         if ws.closed:
                             break
                         res = self.engine.recognize_lines(img, lines, words, batch)
-                    if ws.closed:
-                        break
-                    with ws.cond:
-                        mdata = ws.monitors.get(mon_name)
-                        if mdata is not None:
-                            mdata["cache"].update(res)
-                    payload_lines = {
-                        str(lid): {
-                            "text": data["text"],
-                            "words": {str(wid): txt for wid, txt in data["words"].items()},
-                        }
-                        for lid, data in res.items()
-                    }
-                    ws.send_fn(
-                        {
-                            "event": "ocr",
-                            "session_id": ws.session_id,
-                            "monitor": mon_name,
-                            "lines": payload_lines,
-                        }
-                    )
                 except Exception:
                     traceback.print_exc()
+                    res = {}
+                if ws.closed:
                     break
+                with ws.cond:
+                    mdata["cache"].update(res)
+                ws.send_fn(
+                    {
+                        "event": "ocr",
+                        "session_id": ws.session_id,
+                        "monitor": mon_name,
+                        "lines": _ocr_payload(res),
+                        # Not cached, so a later request tries these lines again.
+                        "failed": [lid for lid in batch if lid not in res],
+                    }
+                )
 
         t = threading.Thread(target=worker, daemon=True)
         t.start()
@@ -503,31 +506,26 @@ class HintsDaemon:
                 img, lines, words = mdata["img"], mdata["lines"], mdata["words"]
 
         if missing and img is not None:
-            with self.engine_lock:
-                res = self.engine.recognize_lines(img, lines, words, missing)
+            try:
+                with self.engine_lock:
+                    res = self.engine.recognize_lines(img, lines, words, missing)
+            except Exception:
+                # Still answer below: the overlay is waiting for this req_id.
+                traceback.print_exc()
+                res = {}
             with ws.cond:
-                mdata = ws.monitors.get(target)
-                if mdata is not None:
-                    mdata["cache"].update(res)
+                mdata["cache"].update(res)
 
-        payload_lines = {}
         with ws.cond:
-            mdata = ws.monitors.get(target)
             cache = mdata["cache"] if mdata is not None else {}
-            for lid in line_ids:
-                data = cache.get(lid)
-                if data is not None:
-                    payload_lines[str(lid)] = {
-                        "text": data["text"],
-                        "words": {str(wid): txt for wid, txt in data["words"].items()},
-                    }
+            found = {lid: cache[lid] for lid in line_ids if lid in cache}
         send_json(
             {
                 "event": "ocr_sync",
                 "session_id": sid,
                 "monitor": target,
                 "req_id": req_id,
-                "lines": payload_lines,
+                "lines": _ocr_payload(found),
             }
         )
 
