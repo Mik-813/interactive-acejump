@@ -1,23 +1,32 @@
 """Zero-dependency stdlib client bridge between Hints.qml and hintsd."""
 import json
 import os
+import select
 import socket
 import subprocess
 import sys
-import threading
 import time
 
 SOCK_PATH = os.environ.get(
     "MIK_HINTS_SOCK",
     os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "mik-widget-hints.sock"),
 )
+# Longest wait for a stuck daemon to take a request.
+IO_TIMEOUT_S = 5.0
+# run.sh waits up to 20 s for the socket while the models load.
+START_TIMEOUT_S = 30.0
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def connect_or_start(sock_path=SOCK_PATH):
     def _try():
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.connect(sock_path)
+        s.settimeout(IO_TIMEOUT_S)
+        try:
+            s.connect(sock_path)
+        except OSError:
+            s.close()
+            raise
         return s
 
     try:
@@ -31,12 +40,16 @@ def connect_or_start(sock_path=SOCK_PATH):
 
     run_sh = os.path.join(ROOT_DIR, "run.sh")
     if os.path.isfile(run_sh):
-        subprocess.run(
-            [run_sh, "start"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
+        try:
+            subprocess.run(
+                [run_sh, "start"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=START_TIMEOUT_S,
+            )
+        except subprocess.TimeoutExpired:
+            pass
         for _ in range(50):
             try:
                 return _try()
@@ -68,53 +81,42 @@ def cmd_session(mode):
         print(json.dumps({"kind": "error", "message": str(e)}), flush=True)
         return 1
 
-    # Kick off the initial detection immediately
-    initial = json.dumps({"cmd": mode}) + "\n"
-    sock.sendall(initial.encode("utf-8"))
-
-    stop_evt = threading.Event()
-
-    def sock_to_stdout():
-        rfile = sock.makefile("r", encoding="utf-8", errors="replace")
-        try:
-            for line in rfile:
-                sys.stdout.write(line)
-                sys.stdout.flush()
-        except Exception:
-            pass
-        finally:
-            stop_evt.set()
-
-    t = threading.Thread(target=sock_to_stdout, daemon=True)
-    t.start()
-
     try:
-        for line in sys.stdin:
-            if stop_evt.is_set():
-                break
-            stripped = line.strip()
-            if not stripped:
-                continue
-            if stripped == "quit":
-                try:
-                    sock.sendall(b'{"cmd":"quit"}\n')
-                except OSError:
-                    pass
-                break
-            try:
-                sock.sendall((stripped + "\n").encode("utf-8"))
-            except OSError:
-                break
-            if '"quit"' in stripped:
-                break
+        # Kick off the initial detection immediately
+        sock.sendall((json.dumps({"cmd": mode}) + "\n").encode("utf-8"))
+        return _relay(sock)
     except KeyboardInterrupt:
-        pass
+        return 0
+    except OSError:
+        return 1
     finally:
-        try:
-            sock.close()
-        except Exception:
-            pass
-    return 0
+        sock.close()
+
+
+def _relay(sock):
+    """Copy between the overlay and the daemon until either side is done."""
+    stdin_fd = sys.stdin.fileno()
+    pending = b""
+    while True:
+        ready, _, _ = select.select([sock, stdin_fd], [], [])
+        if sock in ready:
+            data = sock.recv(65536)
+            if not data:
+                return 1
+            sys.stdout.buffer.write(data)
+            sys.stdout.buffer.flush()
+        if stdin_fd in ready:
+            data = os.read(stdin_fd, 65536)
+            if not data:
+                return 0
+            *lines, pending = (pending + data).split(b"\n")
+            for line in lines:
+                line = line.strip()
+                if line == b"quit":
+                    sock.sendall(b'{"cmd":"quit"}\n')
+                    return 0
+                if line:
+                    sock.sendall(line + b"\n")
 
 
 def main():
