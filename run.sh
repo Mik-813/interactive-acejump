@@ -45,6 +45,14 @@ service_installed() {
   [ -f "$SERVICE_FILE" ]
 }
 
+# A recycled PID can belong to any process, so match hintsd's own arguments too.
+is_daemon() {
+  local args
+  [[ "$1" =~ ^[0-9]+$ ]] || return 1
+  args="$(tr '\0' '\n' 2>/dev/null <"/proc/$1/cmdline")" || return 1
+  grep -qxF -- "daemon.hintsd" <<<"$args" && grep -qxF -- "$SOCK_PATH" <<<"$args"
+}
+
 is_running() {
   if service_installed; then
     systemctl --user is-active --quiet "$SERVICE_NAME"
@@ -53,7 +61,7 @@ is_running() {
   [ -f "$PID_FILE" ] || return 1
   local pid
   pid="$(cat "$PID_FILE" 2>/dev/null || true)"
-  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+  is_daemon "$pid"
 }
 
 # download URL SHA256 MAX_BYTES DEST: DEST appears only once the checksum matches.
@@ -213,10 +221,10 @@ cmd_stop() {
     info "Stopping hintsd (pid $pid)..."
     kill "$pid" 2>/dev/null || true
     for _ in $(seq 1 30); do
-      kill -0 "$pid" 2>/dev/null || break
+      is_daemon "$pid" || break
       sleep 0.1
     done
-    if kill -0 "$pid" 2>/dev/null; then
+    if is_daemon "$pid"; then
       kill -9 "$pid" 2>/dev/null || true
     fi
   else

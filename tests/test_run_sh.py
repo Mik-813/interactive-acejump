@@ -2,9 +2,12 @@
 import http.server
 import os
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -108,6 +111,76 @@ class TestSetupDownloads(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("timed out", res.stderr)
         self.assert_no_files("models")
+
+
+FAKE_DAEMON = """import os, socket, sys, time
+with open(os.environ["FAKE_PIDS"], "a") as f:
+    f.write(f"{os.getpid()}\\n")
+time.sleep(0.5)
+s = socket.socket(socket.AF_UNIX)
+s.bind(sys.argv[sys.argv.index("--socket") + 1])
+time.sleep(30)
+"""
+
+
+class TestDaemonControl(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.tmp.name
+        home = os.path.join(d, "home")
+        self.pids_file = os.path.join(d, "pids")
+        self.pid_file = os.path.join(d, "mik-widget-hints.pid")
+        fake = os.path.join(d, "fake.py")
+        write_script(fake, FAKE_DAEMON)
+        write_script(
+            os.path.join(home, "venv", "bin", "python"), f'#!/bin/sh\nexec {sys.executable} {fake} "$@"\n'
+        )
+        write_script(os.path.join(home, "models", "icon_detect_v2.onnx"), "")
+        self.env = dict(
+            os.environ,
+            MIK_HINTS_HOME=home,
+            XDG_RUNTIME_DIR=d,
+            XDG_CONFIG_HOME=os.path.join(d, "config"),
+            FAKE_PIDS=self.pids_file,
+        )
+
+    def tearDown(self):
+        for pid in self.started():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        self.tmp.cleanup()
+
+    def started(self):
+        if not os.path.exists(self.pids_file):
+            return []
+        with open(self.pids_file) as f:
+            return [int(x) for x in f.read().split()]
+
+    def popen(self, cmd):
+        return subprocess.Popen(
+            [os.path.join(ROOT, "run.sh"), cmd],
+            env=self.env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def test_stale_pid_file_does_not_hit_another_process(self):
+        other = subprocess.Popen(["sleep", "30"])
+        try:
+            with open(self.pid_file, "w") as f:
+                f.write(f"{other.pid}\n")
+            self.assertEqual(self.popen("stop").wait(timeout=10), 0)
+            self.assertIsNone(other.poll())
+
+            with open(self.pid_file, "w") as f:
+                f.write(f"{other.pid}\n")
+            self.assertEqual(self.popen("start").wait(timeout=20), 0)
+            self.assertEqual(len(self.started()), 1)
+        finally:
+            other.kill()
+            other.wait()
 
 
 if __name__ == "__main__":
