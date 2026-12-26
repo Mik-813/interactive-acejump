@@ -328,6 +328,40 @@ class TestDaemonStreaming(unittest.TestCase):
             recv()
         self.assertLessEqual(enqueue.call_args.kwargs["radius"], 64)
 
+    def test_scan_finishes_when_the_last_monitor_fails(self):
+        def last_capture_fails(mon, cancelled=None):
+            if mon["name"] == "DP-1":
+                raise RuntimeError("output is gone")
+            return self._fake_capture(mon)
+
+        send, recv = self._run_daemon(FakeEngine(), last_capture_fails)
+        for mode in ("elements", "words"):
+            with self.subTest(mode):
+                send({"cmd": mode})
+                first = recv()
+                self.assertFalse(first["done"])
+                self.assertEqual(
+                    recv(), {"event": "scan_done", "session_id": first["session_id"], "done": True}
+                )
+
+    def test_detection_failure_on_one_monitor_does_not_stop_the_others(self):
+        engine = FakeEngine()
+        detect = engine.detect_words
+        calls = []
+
+        def first_fails(img):
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("out of memory")
+            return detect(img)
+
+        engine.detect_words = first_fails
+        send, recv = self._run_daemon(engine)
+        send({"cmd": "words"})
+        msg = recv()
+        self.assertEqual(msg["monitor"]["name"], "DP-1")
+        self.assertTrue(msg["done"])
+
     def test_recognition_continues_after_a_failure(self):
         engine = FakeEngine()
         recognize = engine.recognize_lines

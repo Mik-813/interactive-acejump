@@ -319,164 +319,120 @@ class HintsDaemon:
         def cancelled():
             return cancel_evt.is_set() or self.shutdown_event.is_set()
 
-        pool = None
-        try:
-            monitors = list_monitors()
-            mon_count = len(monitors)
-            pool, futures = start_parallel_captures(monitors, cancelled)
-            emitted = 0
-
-            for idx, (mon, fut) in enumerate(futures):
-                if cancelled():
-                    break
-                t_mon = time.perf_counter()
-                try:
-                    img, info, cap_ms = fut.result()
-                except Exception as e:
-                    if cancelled():
-                        break
-                    if idx == 0 and mon_count == 1:
-                        raise
-                    print(f"[hintsd] Capture failed on {mon['name']}: {e}", flush=True)
-                    continue
-                if cancelled():
-                    break
-
-                with self.engine_lock:
-                    if cancelled():
-                        break
-                    boxes, det_timing = self.engine.detect_elements(img)
-
-                if cancelled():
-                    break
-
-                labels = make_monitor_labels(len(boxes), idx, mon_count)
-                items = []
-                for item_idx, (b, lbl) in enumerate(zip(boxes, labels)):
-                    coords = box_to_monitor_coords(b, info)
-                    items.append(
-                        {
-                            "id": item_idx,
-                            "label": lbl,
-                            "rect": [coords["x"], coords["y"], coords["w"], coords["h"]],
-                            "cx": coords["cx"],
-                            "cy": coords["cy"],
-                        }
-                    )
-
-                total_ms = round((time.perf_counter() - t_mon) * 1000.0, 1)
-                emitted += 1
-                send_json(
+        def build(result, info, idx, mon_count, _img):
+            boxes, det_timing = result
+            labels = make_monitor_labels(len(boxes), idx, mon_count)
+            items = []
+            for item_idx, (b, lbl) in enumerate(zip(boxes, labels)):
+                coords = box_to_monitor_coords(b, info)
+                items.append(
                     {
-                        "kind": "elements",
-                        "session_id": sid,
-                        "monitor": info["monitor"],
-                        "monitor_index": idx,
-                        "monitor_count": mon_count,
-                        "done": idx == mon_count - 1,
-                        "items": items,
-                        "timing_ms": {
-                            "capture_ms": round(cap_ms, 1),
-                            **det_timing,
-                            "total_ms": total_ms,
-                        },
+                        "id": item_idx,
+                        "label": lbl,
+                        "rect": [coords["x"], coords["y"], coords["w"], coords["h"]],
+                        "cx": coords["cx"],
+                        "cy": coords["cy"],
                     }
                 )
+            return {"items": items}, det_timing
 
-            if emitted == 0 and not cancelled():
-                send_json({"kind": "error", "message": "Failed to capture any monitor"})
-        except Exception as e:
-            if not cancelled():
-                send_json({"kind": "error", "message": str(e)})
-        finally:
-            if pool is not None:
-                pool.shutdown(wait=False, cancel_futures=True)
+        self._scan("elements", sid, send_json, cancelled, self.engine.detect_elements, build)
 
     def _scan_words(self, ws, send_json, cancel_evt):
         def cancelled():
             return cancel_evt.is_set() or ws.closed or self.shutdown_event.is_set()
 
+        def build(result, info, idx, mon_count, img):
+            lines, words, det_timing = result
+            ws.add_monitor(info["monitor"]["name"], img, info, lines, words)
+            sx, sy = info["scale_x"], info["scale_y"]
+            labels = make_monitor_labels(len(words), idx, mon_count)
+            out_lines = [
+                {
+                    "id": ln["id"],
+                    "rect": _px_to_mon_rect(ln["px_rect"], sx, sy),
+                    "word_ids": ln["word_ids"],
+                }
+                for ln in lines
+            ]
+            out_words = [
+                {
+                    "id": w["id"],
+                    "line_id": w["line_id"],
+                    "label": lbl,
+                    "rect": _px_to_mon_rect(w["px_rect"], sx, sy),
+                }
+                for w, lbl in zip(words, labels)
+            ]
+            return {"lines": out_lines, "items": out_words}, det_timing
+
+        self._scan("words", ws.session_id, send_json, cancelled, self.engine.detect_words, build)
+
+    def _scan(self, kind, sid, send_json, cancelled, detect, build):
+        """Detect on every monitor, focused first, sending one message per monitor.
+
+        A monitor that fails is skipped. Unless cancelled, the client always gets
+        either a message with `done: true` or an error.
+        """
         pool = None
+        emitted = 0
+        error = "Failed to capture any monitor"
         try:
             monitors = list_monitors()
             mon_count = len(monitors)
             pool, futures = start_parallel_captures(monitors, cancelled)
-            emitted = 0
 
             for idx, (mon, fut) in enumerate(futures):
-                if cancelled():
-                    break
                 t_mon = time.perf_counter()
                 try:
                     img, info, cap_ms = fut.result()
+                    with self.engine_lock:
+                        if cancelled():
+                            return
+                        result = detect(img)
+                    if cancelled():
+                        return
+                    payload, det_timing = build(result, info, idx, mon_count, img)
                 except Exception as e:
                     if cancelled():
-                        break
-                    if idx == 0 and mon_count == 1:
-                        raise
-                    print(f"[hintsd] Capture failed on {mon['name']}: {e}", flush=True)
+                        return
+                    print(f"[hintsd] Scan failed on {mon['name']}: {e}", flush=True)
+                    if mon_count == 1:
+                        error = str(e)
                     continue
-                if cancelled():
-                    break
 
-                with self.engine_lock:
-                    if cancelled():
-                        break
-                    lines, words, det_timing = self.engine.detect_words(img)
-
-                if cancelled():
-                    break
-
-                mon_name = info["monitor"]["name"]
-                ws.add_monitor(mon_name, img, info, lines, words)
-
-                sx, sy = info["scale_x"], info["scale_y"]
-                labels = make_monitor_labels(len(words), idx, mon_count)
-                out_lines = [
-                    {
-                        "id": ln["id"],
-                        "rect": _px_to_mon_rect(ln["px_rect"], sx, sy),
-                        "word_ids": ln["word_ids"],
-                    }
-                    for ln in lines
-                ]
-                out_words = [
-                    {
-                        "id": w["id"],
-                        "line_id": w["line_id"],
-                        "label": lbl,
-                        "rect": _px_to_mon_rect(w["px_rect"], sx, sy),
-                    }
-                    for w, lbl in zip(words, labels)
-                ]
-                total_ms = round((time.perf_counter() - t_mon) * 1000.0, 1)
                 emitted += 1
                 send_json(
                     {
-                        "kind": "words",
-                        "session_id": ws.session_id,
+                        "kind": kind,
+                        "session_id": sid,
                         "monitor": info["monitor"],
                         "monitor_index": idx,
                         "monitor_count": mon_count,
                         "done": idx == mon_count - 1,
-                        "lines": out_lines,
-                        "items": out_words,
+                        **payload,
                         "timing_ms": {
                             "capture_ms": round(cap_ms, 1),
                             **det_timing,
-                            "total_ms": total_ms,
+                            "total_ms": round((time.perf_counter() - t_mon) * 1000.0, 1),
                         },
                     }
                 )
-
-            if emitted == 0 and not cancelled():
-                send_json({"kind": "error", "message": "Failed to capture any monitor"})
+                if idx == mon_count - 1:
+                    return
         except Exception as e:
-            if not cancelled():
-                send_json({"kind": "error", "message": str(e)})
+            error = str(e)
         finally:
             if pool is not None:
                 pool.shutdown(wait=False, cancel_futures=True)
+
+        if cancelled():
+            return
+        if emitted:
+            # The last monitor failed, so no monitor message carried `done: true`.
+            send_json({"event": "scan_done", "session_id": sid, "done": True})
+        else:
+            send_json({"kind": "error", "message": error})
 
     def _cmd_recognize(self, req, send_json):
         sid = req.get("session_id")
