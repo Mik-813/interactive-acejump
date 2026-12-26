@@ -86,11 +86,15 @@ class TestDaemonStreaming(unittest.TestCase):
         daemon = HintsDaemon(self.sock_path, self.tmpdir.name, engine=engine)
         t = threading.Thread(target=daemon.serve, daemon=True)
         t.start()
-        for _ in range(50):
-            if os.path.exists(self.sock_path):
-                break
-            time.sleep(0.02)
-        return daemon, t
+        # The socket file appears before the daemon listens on it, so probe with a connection.
+        for _ in range(100):
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                try:
+                    probe.connect(self.sock_path)
+                    return daemon, t
+                except OSError:
+                    time.sleep(0.02)
+        self.fail("daemon did not start listening")
 
     def _fake_capture(self, mon, cancelled=None):
         val = 1 if mon["name"] == "HDMI-A-1" else 2
