@@ -8,6 +8,7 @@ from daemon.capture import list_monitors
 
 BTN_LEFT = 0x110
 SUBPIXEL_SCALE = 100
+ROUNDTRIP_TIMEOUT_S = 2.0
 
 
 def compute_extent(monitors):
@@ -43,11 +44,19 @@ class VirtualPointer:
             os.environ["XDG_RUNTIME_DIR"],
             os.environ.get("WAYLAND_DISPLAY", "wayland-0"),
         )
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.connect(path)
         self.next_id = 2
         self.buf = b""
         self.globals = {}
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(ROUNDTRIP_TIMEOUT_S)
+        try:
+            self.sock.connect(path)
+            self._setup()
+        except BaseException:
+            self.sock.close()
+            raise
+
+    def _setup(self):
         registry = self.new_id()
         self.send(1, 1, struct.pack("<I", registry))
         self.roundtrip()
@@ -85,20 +94,29 @@ class VirtualPointer:
         )
         return oid
 
+    def _fill(self, size, deadline):
+        """Read until the buffer holds `size` bytes."""
+        while len(self.buf) < size:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("wayland compositor did not answer in time")
+            self.sock.settimeout(remaining)
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise RuntimeError("wayland connection closed")
+            self.buf += chunk
+
     def roundtrip(self):
         cb = self.new_id()
         self.send(1, 0, struct.pack("<I", cb))
-        self.sock.settimeout(2)
+        deadline = time.monotonic() + ROUNDTRIP_TIMEOUT_S
         while True:
-            while len(self.buf) < 8:
-                chunk = self.sock.recv(65536)
-                if not chunk:
-                    raise RuntimeError("wayland connection closed")
-                self.buf += chunk
+            self._fill(8, deadline)
             obj, word = struct.unpack_from("<II", self.buf)
             size, opcode = word >> 16, word & 0xFFFF
-            while len(self.buf) < size:
-                self.buf += self.sock.recv(65536)
+            if size < 8:
+                raise RuntimeError("malformed wayland message")
+            self._fill(size, deadline)
             body, self.buf = self.buf[8:size], self.buf[size:]
             if obj == 1 and opcode == 0:
                 _, code, n = struct.unpack_from("<III", body)

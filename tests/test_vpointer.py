@@ -1,7 +1,13 @@
 """Unit tests for mixed-scale virtual pointer layout extent and coordinate encoding."""
+import os
+import socket
+import struct
+import tempfile
+import threading
 import unittest
+from unittest.mock import patch
 
-from daemon.vpointer import SUBPIXEL_SCALE, compute_extent, encode_motion_absolute
+from daemon.vpointer import SUBPIXEL_SCALE, VirtualPointer, compute_extent, encode_motion_absolute
 
 
 class TestVirtualPointerMapping(unittest.TestCase):
@@ -44,6 +50,53 @@ class TestVirtualPointerMapping(unittest.TestCase):
         self.assertEqual((ix_lo, iy_lo), (0, 0))
         ix_hi, iy_hi, iw_hi, ih_hi = encode_motion_absolute(9999.0, 9999.0, ext)
         self.assertEqual((ix_hi, iy_hi), (iw_hi, ih_hi))
+
+
+class TestCompositorFailures(unittest.TestCase):
+    def connect(self, reply, close):
+        """Run VirtualPointer against a fake compositor; return the exception it raised."""
+        with tempfile.TemporaryDirectory() as d, socket.socket(socket.AF_UNIX) as srv:
+            srv.bind(os.path.join(d, "wl"))
+            srv.listen(1)
+            done = threading.Event()
+
+            def serve():
+                conn, _ = srv.accept()
+                with conn:
+                    conn.sendall(reply)
+                    if close:
+                        conn.shutdown(socket.SHUT_WR)
+                    done.wait(10)
+
+            result = []
+
+            def run():
+                try:
+                    VirtualPointer()
+                except Exception as e:
+                    result.append(e)
+
+            env = {"XDG_RUNTIME_DIR": d, "WAYLAND_DISPLAY": "wl"}
+            with patch.dict(os.environ, env), patch(
+                "daemon.vpointer.ROUNDTRIP_TIMEOUT_S", 0.5, create=True
+            ):
+                threading.Thread(target=serve, daemon=True).start()
+                client = threading.Thread(target=run, daemon=True)
+                client.start()
+                client.join(3)
+                stuck = client.is_alive()
+                done.set()
+            self.assertFalse(stuck, "still waiting for the compositor")
+            return result[0]
+
+    def test_close_in_the_middle_of_a_message(self):
+        self.assertIn("closed", str(self.connect(struct.pack("<II", 2, 64 << 16), close=True)))
+
+    def test_message_size_below_the_header(self):
+        self.assertIn("malformed", str(self.connect(struct.pack("<II", 9, 0), close=False)))
+
+    def test_silent_compositor(self):
+        self.assertIsInstance(self.connect(b"", close=False), TimeoutError)
 
 
 if __name__ == "__main__":
