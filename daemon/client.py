@@ -15,13 +15,15 @@ SOCK_PATH = os.environ.get(
 IO_TIMEOUT_S = 5.0
 # run.sh waits up to 20 s for the socket while the models load.
 START_TIMEOUT_S = 30.0
+# How long to keep trying to connect once run.sh start has returned.
+RETRY_S = 5.0
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def connect_or_start(sock_path=SOCK_PATH):
-    def _try():
+    def _try(timeout=IO_TIMEOUT_S):
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(IO_TIMEOUT_S)
+        s.settimeout(timeout)
         try:
             s.connect(sock_path)
         except OSError:
@@ -40,6 +42,8 @@ def connect_or_start(sock_path=SOCK_PATH):
 
     run_sh = os.path.join(ROOT_DIR, "run.sh")
     if os.path.isfile(run_sh):
+        # Tells the overlay to wait longer than for a normal scan.
+        print(json.dumps({"event": "starting"}), flush=True)
         try:
             subprocess.run(
                 [run_sh, "start"],
@@ -50,11 +54,15 @@ def connect_or_start(sock_path=SOCK_PATH):
             )
         except subprocess.TimeoutExpired:
             pass
-        for _ in range(50):
+        deadline = time.monotonic() + RETRY_S
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             try:
-                return _try()
+                return _try(min(IO_TIMEOUT_S, remaining))
             except OSError:
-                time.sleep(0.1)
+                time.sleep(min(0.1, max(0, deadline - time.monotonic())))
 
     raise RuntimeError("hintsd is not running. Run ./run.sh setup && ./run.sh start")
 
